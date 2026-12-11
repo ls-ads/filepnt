@@ -117,3 +117,76 @@ fn mcp_scan_appears_in_cli_history() {
     assert_eq!(events[0]["actor"], "mcp");
     assert_eq!(events[0]["kind"], "scan_completed");
 }
+
+#[test]
+fn inventory_respects_nested_gitignore_and_developer_defaults() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path(".gitignore"), "*.log\n!keep.log\n.env.local\n").unwrap();
+    for directory in ["nested", "node_modules", ".venv", "target", "custom-env"] {
+        fs::create_dir(fixture.path(directory)).unwrap();
+        fs::write(fixture.path(&format!("{directory}/sample.txt")), "test").unwrap();
+    }
+    fs::write(fixture.path("custom-env/pyvenv.cfg"), "home = test").unwrap();
+    fs::write(
+        fixture.path("nested/.gitignore"),
+        "!nested.log\nsample.txt\n",
+    )
+    .unwrap();
+    for file in [
+        "ignore.log",
+        "keep.log",
+        "nested/nested.log",
+        ".env",
+        ".env.local",
+        ".npmrc",
+    ] {
+        fs::write(fixture.path(file), "TOKEN=fixture-secret").unwrap();
+    }
+    fixture.run("index");
+    let inventory = fixture.run("files");
+    let files = inventory["files"].as_array().unwrap();
+    assert_eq!(files.len(), 6, "{inventory}");
+    for file in files {
+        let path = file["path"].as_str().unwrap();
+        assert_eq!(
+            file["metadata"]["sensitive"],
+            matches!(path, ".env" | ".npmrc")
+        );
+    }
+    assert!(
+        !fixture
+            .run("history")
+            .to_string()
+            .contains("fixture-secret")
+    );
+}
+
+#[test]
+fn dotenv_inspection_returns_only_names_even_for_ignored_files() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path(".gitignore"), ".env*\n").unwrap();
+    fs::write(
+        fixture.path(".env.local"),
+        "export API_KEY = secret-value\nMULTILINE='line\nSECRET_VALUE=inside\nend'\nAPI_KEY=duplicate\n",
+    ).unwrap();
+    let output = fixture
+        .command()
+        .args(["env-names", ".env.local"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["names"], json!(["API_KEY", "MULTILINE"]));
+    assert_eq!(result["sensitive"], true);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret-value"));
+    let outside = fixture
+        .command()
+        .args(["env-names", "../.env"])
+        .output()
+        .unwrap();
+    assert!(!outside.status.success());
+}

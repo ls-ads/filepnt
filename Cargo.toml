@@ -8,6 +8,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
+ignore = "0.4"
 walkdir = "2"
+cap-std = "4"
+cap-fs-ext = "4"
 crossterm = "0.29"
 unicode-width = "0.2"

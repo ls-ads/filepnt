@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, Metadata},
+    fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
+
+use crate::policy;
 
 pub struct Inventory {
     db: Connection,
@@ -28,17 +30,6 @@ fn path_key(path: &Path) -> Vec<u8> {
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect()
-}
-
-fn linked(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
 }
 
 fn timestamp(time: std::io::Result<SystemTime>) -> Option<String> {
@@ -68,7 +59,7 @@ impl Inventory {
             bail!("database must be outside the inventory root");
         }
         if let Ok(metadata) = fs::symlink_metadata(&database)
-            && (linked(&metadata) || !metadata.is_file())
+            && (policy::linked(&metadata) || !metadata.is_file())
         {
             bail!("database must be a regular file");
         }
@@ -112,6 +103,20 @@ impl Inventory {
         tx.execute_batch("DELETE FROM pending;")?;
         let mut count = 0;
         {
+            let mut inherited_rules = Vec::new();
+            if !self.root.join(".git").exists() {
+                let mut ancestors = Vec::new();
+                for ancestor in self.root.ancestors().skip(1) {
+                    ancestors.push(ancestor);
+                    if ancestor.join(".git").exists() {
+                        for directory in ancestors.into_iter().rev() {
+                            inherited_rules.extend(policy::gitignore(directory)?);
+                        }
+                        break;
+                    }
+                }
+            }
+            let mut local_rules = Vec::new();
             let mut insert = tx
                 .prepare("INSERT INTO pending (native_path, path, metadata) VALUES (?1, ?2, ?3)")?;
             let mut entries = WalkDir::new(&self.root)
@@ -120,30 +125,47 @@ impl Inventory {
                 .into_iter();
             while let Some(entry) = entries.next() {
                 let entry = entry?;
+                let depth = entry.depth();
+                let path = entry.path();
                 let metadata = fs::symlink_metadata(entry.path())
                     .with_context(|| format!("inspect {}", entry.path().display()))?;
-                if entry.depth() == 0 {
-                    if linked(&metadata) || !metadata.is_dir() {
-                        bail!("inventory root changed during scan");
-                    }
-                    continue;
+                if depth == 0 && (policy::linked(&metadata) || !metadata.is_dir()) {
+                    bail!("inventory root changed during scan");
                 }
-                if linked(&metadata) || entry.file_name() == ".git" {
+                local_rules.truncate(depth);
+                let rules = inherited_rules
+                    .iter()
+                    .map(Some)
+                    .chain(local_rules.iter().map(Option::as_ref));
+                let ignored = depth > 0
+                    && rules
+                        .rev()
+                        .flatten()
+                        .map(|rules| rules.matched(path, metadata.is_dir()))
+                        .find(|rule| !rule.is_none())
+                        .is_some_and(|rule| rule.is_ignore());
+                if depth > 0 && (ignored || policy::excluded(path, &metadata)) {
                     if entry.file_type().is_dir() {
                         entries.skip_current_dir();
                     }
                     continue;
                 }
+                if metadata.is_dir() {
+                    local_rules.push(policy::gitignore(path)?);
+                }
                 if !metadata.is_file() {
                     continue;
                 }
                 let relative = entry.path().strip_prefix(&self.root)?;
+                let sensitive = policy::sensitivity(relative);
                 let attributes = json!({
                     "bytes": metadata.len(),
                     "modified_ns": timestamp(metadata.modified()),
                     "created_ns": timestamp(metadata.created()),
                     "readonly": metadata.permissions().readonly(),
                     "extension": relative.extension().and_then(|part| part.to_str()),
+                    "sensitive": sensitive.is_some(),
+                    "sensitivity_reason": sensitive,
                 });
                 insert.execute(params![
                     path_key(relative),

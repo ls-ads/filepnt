@@ -1,5 +1,6 @@
 mod inventory;
 mod mcp;
+mod policy;
 mod viewer;
 
 use std::{io::IsTerminal, path::PathBuf};
@@ -36,10 +37,16 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+    /// Inspect variable names in an explicitly selected root-relative .env file.
+    EnvNames { path: PathBuf },
     /// Follow events in an interactive terminal.
     View,
     /// Serve inventory tools over local MCP stdio.
-    Mcp,
+    Mcp {
+        /// Enable the tool that returns dotenv variable names.
+        #[arg(long)]
+        allow_env_names: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -54,8 +61,9 @@ fn main() -> Result<()> {
         Command::Index => inventory.scan("cli")?,
         Command::Files { after, limit } => inventory.files(after, limit)?,
         Command::History { limit } => inventory.history(limit)?,
+        Command::EnvNames { path } => policy::env_names(inventory.root(), &path)?,
         Command::View => return viewer::run(&inventory),
-        Command::Mcp => return mcp::serve(&mut inventory),
+        Command::Mcp { allow_env_names } => return mcp::serve(&mut inventory, allow_env_names),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

@@ -64,7 +64,17 @@ pub fn run(inventory: &Inventory) -> Result<()> {
                 let actor = entry["actor"].as_str().unwrap_or_default();
                 let kind = entry["kind"].as_str().unwrap_or_default();
                 let path = entry["path"].as_str().unwrap_or_default();
-                let line = printable(&format!("{time}  {actor:<3}  {kind:<14}  {path}"), width);
+                let sensitive = if entry["after"]["sensitive"] == true
+                    || entry["before"]["sensitive"] == true
+                {
+                    "[sensitive] "
+                } else {
+                    ""
+                };
+                let line = printable(
+                    &format!("{time}  {actor:<3}  {kind:<14}  {sensitive}{path}"),
+                    width,
+                );
                 queue!(output, Print("\r\n"), Print(line))?;
             }
         }
