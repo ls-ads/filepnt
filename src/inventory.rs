@@ -103,6 +103,9 @@ impl Inventory {
         if database.starts_with(&root) {
             bail!("database must be outside the inventory root");
         }
+        if policy::sensitivity(Path::new(name)).is_some() {
+            bail!("database path has a sensitive filename");
+        }
         if let Ok(metadata) = fs::symlink_metadata(&database)
             && (policy::linked(&metadata) || !metadata.is_file())
         {

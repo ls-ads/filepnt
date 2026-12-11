@@ -34,6 +34,9 @@ pub(crate) struct Adapter {
 }
 
 pub(crate) fn load_adapters(path: &Path) -> Result<Adapters> {
+    if policy::sensitivity(path).is_some() || policy::sensitivity(&path.canonicalize()?).is_some() {
+        bail!("converter configuration path is sensitive");
+    }
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(32769).read_to_end(&mut bytes)?;
