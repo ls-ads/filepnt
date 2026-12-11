@@ -27,39 +27,85 @@ pub fn linked(metadata: &Metadata) -> bool {
 }
 
 pub fn excluded(path: &Path, metadata: &Metadata) -> bool {
-    let name = name(path);
     linked(metadata)
-        || name == ".git"
-        || (metadata.is_dir()
-            && (matches!(
-                name.as_str(),
-                ".venv"
-                    | "venv"
-                    | "virtualenv"
-                    | ".tox"
-                    | ".nox"
-                    | "__pycache__"
-                    | ".pytest_cache"
-                    | ".mypy_cache"
-                    | ".ruff_cache"
-                    | "node_modules"
-                    | "bower_components"
-                    | ".pnpm-store"
-                    | ".next"
-                    | ".nuxt"
-                    | "target"
-                    | ".gradle"
-                    | ".dart_tool"
-                    | ".pub-cache"
-                    | ".build"
-                    | "dist"
-                    | "build"
-                    | "obj"
-                    | ".bundle"
-                    | "pods"
-                    | "carthage"
-                    | "vendor"
-            ) || path.join("pyvenv.cfg").is_file()))
+        || name(path) == ".git"
+        || (metadata.is_dir() && (excluded_directory(path) || path.join("pyvenv.cfg").is_file()))
+}
+
+fn excluded_directory(path: &Path) -> bool {
+    matches!(
+        name(path).as_str(),
+        ".venv"
+            | "venv"
+            | "virtualenv"
+            | ".tox"
+            | ".nox"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | "node_modules"
+            | "bower_components"
+            | ".pnpm-store"
+            | ".next"
+            | ".nuxt"
+            | "target"
+            | ".gradle"
+            | ".dart_tool"
+            | ".pub-cache"
+            | ".build"
+            | "dist"
+            | "build"
+            | "obj"
+            | ".bundle"
+            | "pods"
+            | "carthage"
+            | "vendor"
+            | ".git"
+    )
+}
+
+pub fn target_excluded(root: &Path, target: &Path) -> Result<bool> {
+    if name(target) == ".git" || sensitivity(target).is_some() {
+        return Ok(true);
+    }
+    let mut rules = inherited_rules(root)?;
+    let mut current = root.to_owned();
+    let mut components = target.components().peekable();
+    while let Some(Component::Normal(part)) = components.next() {
+        rules.extend(gitignore(&current)?);
+        current.push(part);
+        let directory = components.peek().is_some();
+        let decision = rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(&current, directory))
+            .find(|rule| !rule.is_none());
+        if decision.is_some_and(|rule| rule.is_ignore())
+            || (directory && (excluded_directory(&current) || current.join("pyvenv.cfg").is_file()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn inherited_rules(root: &Path) -> Result<Vec<Gitignore>> {
+    if root.join(".git").exists() {
+        return Ok(Vec::new());
+    }
+    let mut ancestors = Vec::new();
+    for ancestor in root.ancestors().skip(1) {
+        ancestors.push(ancestor);
+        if ancestor.join(".git").exists() {
+            let mut rules = Vec::new();
+            for directory in ancestors.into_iter().rev() {
+                rules.extend(gitignore(directory)?);
+            }
+            return Ok(rules);
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn matches_suffix(path: &Path, parts: &[&str]) -> bool {
@@ -118,7 +164,7 @@ pub fn sensitivity(path: &Path) -> Option<&'static str> {
     None
 }
 
-fn open_regular(dir: &Dir, filename: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(dir: &Dir, filename: &Path) -> io::Result<File> {
     let metadata = dir.symlink_metadata(filename)?;
     if !metadata.is_file() {
         return Err(io::Error::new(
