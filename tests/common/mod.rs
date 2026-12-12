@@ -56,9 +56,15 @@ impl Fixture {
         Self(dir)
     }
 
+    /// filepnt sandboxed in this fixture's folder, without `--json`.
+    pub fn plain_command(&self) -> Command {
+        filepnt_in(&self.0)
+    }
+
     pub fn command(&self) -> Command {
-        let mut command = json_command();
+        let mut command = self.plain_command();
         command
+            .arg("--json")
             .env("FILEPNT_HOME", self.config_dir())
             .env("FILEPNT_TEST_OS_HOME", self.0.join("os"))
             // The person at a terminal, unless a test says it is a script.
@@ -189,8 +195,79 @@ impl Fixture {
 }
 
 /// filepnt with JSON output, which these tests parse.
+/// The filepnt binary under test, for tests that pass its path as a value.
+pub const BINARY: &str = env!("CARGO_BIN_EXE_filepnt");
+
+/// Variables a Windows process needs to run at all; they name the system
+/// folder and temporary folders, never a program or a setting of the person.
+pub const KEPT_VARIABLES: &[&str] = &[
+    "SystemRoot",
+    "SYSTEMROOT",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "RUST_BACKTRACE",
+];
+
+/// Programs a test must never be able to start: hosts `install` registers
+/// filepnt with, and editors `config edit` opens.
+pub const HOST_PROGRAMS: &[&str] = &[
+    "claude", "codex", "opencode", "gemini", "cursor", "code", "goose", "vim", "nano", "notepad",
+];
+
+/// The folder a sandbox lets a test put stand-ins in: the only one on PATH.
+pub fn stand_ins(sandbox: &Path) -> PathBuf {
+    sandbox.join("stand-ins")
+}
+
+/// filepnt with an environment that cannot reach the person's programs or
+/// settings, even by mistake: it starts from an empty environment, PATH
+/// holds only `sandbox/stand-ins`, and every home and app-data variable
+/// points into `sandbox`. A test that needs more sets it after this.
+pub fn filepnt_in(sandbox: &Path) -> Command {
+    let user = sandbox.join("user");
+    for folder in [stand_ins(sandbox), user.join("roaming"), user.join("local")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let mut command = Command::new(BINARY);
+    command.env_clear();
+    for name in KEPT_VARIABLES {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("PATH", stand_ins(sandbox))
+        .env("HOME", &user)
+        .env("USERPROFILE", &user)
+        .env("APPDATA", user.join("roaming"))
+        .env("LOCALAPPDATA", user.join("local"))
+        .env("XDG_CONFIG_HOME", user.join("config"))
+        .env("XDG_DATA_HOME", user.join("data"))
+        .env("XDG_STATE_HOME", user.join("state"))
+        .env("XDG_CACHE_HOME", user.join("cache"))
+        // In a build with the seam, the operating system's config folder is
+        // the sandbox's too; a build without it looks the folder up itself.
+        .env("FILEPNT_TEST_OS_HOME", sandbox.join("os"));
+    command
+}
+
+/// A sandbox for commands that belong to no fixture, one per test process.
+pub fn shared_sandbox() -> PathBuf {
+    std::env::temp_dir().join(format!("filepnt-sandbox-{}", std::process::id()))
+}
+
+/// filepnt in the shared sandbox.
+pub fn filepnt() -> Command {
+    filepnt_in(&shared_sandbox())
+}
+
 pub fn json_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_filepnt"));
+    let mut command = filepnt();
     command.arg("--json");
     command
 }

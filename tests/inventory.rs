@@ -664,7 +664,7 @@ fn protected_model_calls_require_a_registered_private_profile() {
 
     let converter = command()
         .args(["config", "set", "pdftotext", "--path"])
-        .arg(env!("CARGO_BIN_EXE_filepnt"))
+        .arg(BINARY)
         .output()
         .unwrap();
     assert!(!converter.status.success());
@@ -1876,7 +1876,8 @@ fn text_by_default_and_json_equals_the_mcp_result() {
     );
 
     // Without --json the same result is text, with times as YYYY-MM-DD HH:MM:SS.
-    let text = Command::new(env!("CARGO_BIN_EXE_filepnt"))
+    let text = fixture
+        .plain_command()
         .arg("--db")
         .arg(fixture.0.join("inventory.sqlite3"))
         .args(["event", "list"])
@@ -1891,7 +1892,8 @@ fn text_by_default_and_json_equals_the_mcp_result() {
         "{text}"
     );
     assert!(!text.contains(time), "{text}");
-    let files = Command::new(env!("CARGO_BIN_EXE_filepnt"))
+    let files = fixture
+        .plain_command()
         .args(["file", "list"])
         .arg(fixture.path(""))
         .arg("--db")

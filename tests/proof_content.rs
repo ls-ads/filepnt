@@ -49,6 +49,12 @@ fn empty_path(fixture: &Fixture) -> OsString {
 }
 
 fn output_with(fixture: &Fixture, env: &[(&str, &OsString)], args: &[&str]) -> Output {
+    for (name, value) in env {
+        // A PATH a test gives holds only stand-ins inside the fixture.
+        if *name == "PATH" {
+            assert!(Path::new(value).starts_with(&fixture.0), "{value:?}");
+        }
+    }
     let mut command = fixture.command();
     for (name, value) in env {
         command.env(name, value);
@@ -1008,11 +1014,7 @@ fn no_tool_or_command_takes_a_free_prompt() {
     let mut pending = vec![Vec::<String>::new()];
     let mut seen = 0;
     while let Some(path) = pending.pop() {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_filepnt"))
-            .args(&path)
-            .arg("--help")
-            .output()
-            .unwrap();
+        let output = filepnt().args(&path).arg("--help").output().unwrap();
         let help = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
         assert!(output.status.success(), "{path:?}: {output:?}");
         seen += 1;

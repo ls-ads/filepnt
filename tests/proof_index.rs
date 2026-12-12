@@ -959,7 +959,8 @@ fn every_time_that_leaves_the_tool_is_rfc_3339_in_utc_or_the_text_form() {
     ));
     // The same instants in text are `YYYY-MM-DD HH:MM:SS`.
     let text = |words: &[&str]| {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_filepnt"))
+        let output = fixture
+            .plain_command()
             .env("FILEPNT_HOME", fixture.config_dir())
             .env("FILEPNT_TEST_OS_HOME", fixture.0.join("os"))
             .env("FILEPNT_TEST_SCHEDULER", fixture.scheduler_dir())
@@ -1004,7 +1005,7 @@ fn a_folders_first_index_is_the_persons_even_when_the_database_exists() {
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("b.txt"), "b").unwrap();
     let in_other = |words: &[&str]| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_filepnt"));
+        let mut command = fixture.plain_command();
         command
             .arg("--json")
             .env("FILEPNT_HOME", fixture.config_dir())

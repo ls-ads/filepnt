@@ -4,9 +4,11 @@
 //! `cargo test`; the build these run against has no `test-trust`.
 #![cfg(not(feature = "test-trust"))]
 
+mod common;
+
 use std::{
     fs,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,7 +39,7 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
         fs::write(folder.join("config.ini"), &allowance).unwrap();
     }
     let filepnt = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_filepnt"));
+        let mut command = common::filepnt_in(&dir);
         command
             .env("FILEPNT_TEST_OS_HOME", decoy.join("seam"))
             .env("FILEPNT_HOME", decoy.join("home"))
@@ -56,7 +58,14 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
     let output = filepnt().args(["mcp", "--allow-content"]).output().unwrap();
     assert!(!output.status.success(), "{output:?}");
     let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("never read for allowances"), "{message}");
+    // The real lookup ignores the decoys. On Windows the sandbox's own
+    // profile folder is not one the operating system knows, so the lookup
+    // fails and no allowance is honoured at all.
+    assert!(
+        message.contains("never read for allowances")
+            || (cfg!(windows) && message.contains("no allowance is honoured")),
+        "{message}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -71,7 +80,7 @@ fn the_terminal_seam_is_ignored_without_the_seam() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("a.txt"), "a").unwrap();
     let filepnt = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_filepnt"));
+        let mut command = common::filepnt_in(&dir);
         command
             .env("FILEPNT_HOME", dir.join("home"))
             // Claims a terminal; stdin is not one, so this is a script.
