@@ -88,4 +88,4 @@ filepnt keeps credential files out of extraction and refuses any extract that lo
 
 ## Licence
 
-No licence has been chosen yet; until one is added, all rights are reserved.
+GPL-3.0-only. See [LICENSE](LICENSE).
