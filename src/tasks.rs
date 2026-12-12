@@ -380,6 +380,16 @@ fn process(
         private || !inventory.is_private_path(Path::new(&path))?,
         "document became private; restart the task"
     );
+    // What the result could not replace is known before anything is sent:
+    // an agent's or a script's run sends the model no file whose fields for
+    // these tasks the person wrote (AUG-006).
+    if !crate::annotations::is_person(actor) {
+        let fields: Vec<&'static str> = tasks.fields().collect();
+        let held = inventory.hand_written(file, &fields)?;
+        if !held.is_empty() {
+            return Err(inventory.keep(Path::new(&path), actor, &held)?);
+        }
+    }
     if client.is_none() {
         *client = Some(ModelClient::connect(profile)?);
     }

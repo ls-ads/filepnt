@@ -2579,7 +2579,8 @@ fn an_ungranted_agent_cannot_tell_detected_from_marked_files() {
         .iter()
         .map(|item| item["status"].as_str().unwrap())
         .collect();
-    assert_eq!(annotated, ["recorded"], "{batch}");
+    // Without content a saved item answers `processed` (AUG-006).
+    assert_eq!(annotated, ["processed"], "{batch}");
     // The person still sees why each is sensitive.
     let person = fixture.run("file list");
     let reason = |path: &str| {
@@ -3072,8 +3073,8 @@ fn the_persons_fields_carry_forward_to_the_next_revision() {
         batch.to_string().contains("written by the person"),
         "{batch}"
     );
-    // Without content the refusal is one fixed sentence: it says nothing of
-    // who wrote which field (AUG-006).
+    // Without content the kept file answers as a saved one would: it says
+    // nothing of who wrote which field (AUG-006).
     let without = fixture.mcp_response(
         &["--allow-annotate"],
         "annotate_files",
@@ -3082,8 +3083,8 @@ fn the_persons_fields_carry_forward_to_the_next_revision() {
     let items: Value =
         serde_json::from_str(without["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
-        items["items"][0]["error"],
-        "this file's annotation is kept as it is; the result was not saved",
+        items["items"][0],
+        json!({"file_id":1,"status":"processed"}),
         "{items}"
     );
     // The person's run shows what it would replace, as for one revision.
@@ -3505,7 +3506,7 @@ fn the_persons_profile_run_keeps_their_text_as_history() {
 }
 
 #[test]
-fn without_content_history_is_a_count() {
+fn without_content_history_and_version_are_left_out() {
     let fixture = Fixture::new();
     fs::write(fixture.path("note.txt"), "a plain note").unwrap();
     fixture.run("index");
@@ -3533,8 +3534,7 @@ fn without_content_history_is_a_count() {
     let files: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let data = &files["items"][0]["annotation"]["data"];
-    assert_eq!(data["history"], 1, "{files}");
-    for key in ["authors", "actor", "profile", "model"] {
+    for key in ["authors", "actor", "profile", "model", "history", "version"] {
         assert!(
             data.get(key).is_none(),
             "{key} shown without content: {files}"
@@ -4221,7 +4221,7 @@ fn a_failed_tag_plan_lookup_refuses_the_move() {
 }
 
 #[test]
-fn without_content_annotation_events_name_only_agents() {
+fn without_content_annotation_events_name_no_actor() {
     let fixture = Fixture::new();
     fs::write(fixture.path("mine.txt"), "the person's note").unwrap();
     fs::write(fixture.path("theirs.txt"), "an agent's note").unwrap();
@@ -4272,10 +4272,8 @@ fn without_content_annotation_events_name_only_agents() {
         bare.contains(&(json!("mine.txt"), None)),
         "the person's actor shown: {bare:?}"
     );
-    assert!(
-        bare.contains(&(json!("theirs.txt"), Some(json!("mcp")))),
-        "{bare:?}"
-    );
+    // Nor the agent's: who wrote would tell the person's fields apart.
+    assert!(bare.contains(&(json!("theirs.txt"), None)), "{bare:?}");
     let full = events(&["--allow-content"]);
     assert!(
         full.contains(&(json!("mine.txt"), Some(json!("cli:terminal")))),

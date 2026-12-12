@@ -732,6 +732,31 @@ impl Inventory {
         )
     }
 
+    /// Record that `actor`'s result was not saved over the person's `held`
+    /// fields, as an `annotated` event like a saved one, so the history reads
+    /// alike either way to anyone without content (AUG-006); return the
+    /// refusal to answer with.
+    pub(crate) fn keep(&self, path: &Path, actor: &str, held: &[&str]) -> Result<anyhow::Error> {
+        self.db.execute(
+            "INSERT INTO events(root,actor,kind,path,after) VALUES (?1,?2,'annotated',?3,?4)",
+            params![
+                self.root_key,
+                actor,
+                path.to_string_lossy(),
+                json!({"kept":held}).to_string()
+            ],
+        )?;
+        Ok(if actor == "cli:script" {
+            anyhow::anyhow!(
+                "this file's annotation was written by the person for this revision and is kept; a script's result does not replace it. Data piped on stdin counts as a script: at a terminal, give it with `--file PATH` instead"
+            )
+        } else {
+            anyhow::anyhow!(
+                "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
+            )
+        })
+    }
+
     pub(crate) fn merge_annotation(
         &self,
         file: i64,
@@ -826,18 +851,13 @@ impl Inventory {
                 ("sexual_content", update.sexual_content.is_some()),
                 ("private_info", update.private_info.is_some()),
             ];
-            if touched
+            let held: Vec<&str> = touched
                 .iter()
-                .any(|(field, set)| *set && annotations::by_person(&data, field))
-            {
-                if actor == "cli:script" {
-                    bail!(
-                        "this file's annotation was written by the person for this revision and is kept; a script's result does not replace it. Data piped on stdin counts as a script: at a terminal, give it with `--file PATH` instead"
-                    );
-                }
-                bail!(
-                    "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
-                );
+                .filter(|(field, set)| *set && annotations::by_person(&data, field))
+                .map(|(field, _)| *field)
+                .collect();
+            if !held.is_empty() {
+                return Err(self.keep(path, actor, &held)?);
             }
         }
         // The person replacing their own hand-written text with a profile's

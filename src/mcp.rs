@@ -328,16 +328,13 @@ fn without_content(value: &mut Value) {
             }
             // An annotation's history is the person's earlier text: without
             // content only its length shows, and not who wrote which field.
-            if let Some(Value::Array(history)) = object.get("history") {
-                let count = history.len();
-                object.insert("history".into(), json!(count));
-            }
-            // An annotation's last writer, with which fields are present, can
-            // tell a hand-written field; without content none of it shows.
+            // An annotation's last writer, its edits and its history can tell
+            // a hand-written field; without content none of it shows.
             if object.contains_key("authors")
+                || object.contains_key("history")
                 || (object.contains_key("version") && object.contains_key("profile"))
             {
-                for key in ["authors", "actor", "profile", "model"] {
+                for key in ["authors", "actor", "profile", "model", "history", "version"] {
                     object.remove(key);
                 }
             }
@@ -382,8 +379,9 @@ fn withhold_tag_paths(result: &mut Value, tagged: &std::collections::HashSet<i64
     }
 }
 
-/// Events on annotations keep the actor's class only when it is an agent's;
-/// otherwise the actor is omitted.
+/// Events on annotations name no actor and carry no before or after: who
+/// wrote, and whether a result was kept from the person's fields, read
+/// alike without content (AUG-006).
 fn withhold_annotation_actors(result: &mut Value) {
     for event in result["items"].as_array_mut().into_iter().flatten() {
         if !matches!(
@@ -392,18 +390,9 @@ fn withhold_annotation_actors(result: &mut Value) {
         ) {
             continue;
         }
-        let class = event["actor"]
-            .as_str()
-            .and_then(|actor| actor.split(':').next())
-            .map(str::to_owned);
         if let Some(object) = event.as_object_mut() {
-            match class.as_deref() {
-                Some("mcp") => {
-                    object.insert("actor".into(), json!("mcp"));
-                }
-                _ => {
-                    object.remove("actor");
-                }
+            for key in ["actor", "before", "after"] {
+                object.remove(key);
             }
         }
     }
@@ -909,7 +898,19 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         };
         inventory.begin_write(message.as_deref())?;
     }
-    let mut result = dispatch_call(inventory, name, &arguments)?;
+    // Without content a run's answer is the same whether or not the person
+    // wrote a field it would replace (AUG-006): a result kept from their
+    // fields answers as a processed one.
+    let mut result = match dispatch_call(inventory, name, &arguments) {
+        Err(error)
+            if !p.content
+                && ANNOTATING_ONE.contains(&name)
+                && error.to_string().contains("written by the person") =>
+        {
+            json!({"status":"recorded","file_id":arguments["file_id"]})
+        }
+        other => other?,
+    };
     // Paths a plan built from embedded tags spell out those tags: without
     // content its answers give counts only and its events no paths (ORG-003).
     if !p.content
@@ -937,7 +938,55 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
     {
         object.insert("changed".into(), inventory.changed()?);
     }
+    if !p.content {
+        alike_without_content(name, &mut result);
+    }
     Ok(shape(name, result, p.content, true, &query))
+}
+
+/// Tools that run a model over one file.
+const ANNOTATING_ONE: [&str; 3] = ["summarize_file", "tag_file", "classify_file"];
+
+/// Runs smaller than this give no totals an agent without content could
+/// split into what happened to each file.
+const TOTALS_FROM: usize = 10;
+
+/// Without content, nothing in a run's answer tells a file whose fields the
+/// person wrote from one whose fields a model wrote: one file, or each item
+/// of a batch, is `processed` either way; a small run gives no counts of
+/// events or tokens; standardizing gives no count of the person's tags kept.
+fn alike_without_content(name: &str, result: &mut Value) {
+    let processed = |item: &mut Value| {
+        let kept = item["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("written by the person") || error == KEPT);
+        if item["status"] == "recorded" || kept {
+            *item = json!({"file_id":item["file_id"],"status":"processed"});
+        }
+    };
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    match name {
+        _ if ANNOTATING_ONE.contains(&name) => processed(result),
+        "annotate_files" => {
+            let count = match object.get_mut("items").and_then(Value::as_array_mut) {
+                Some(items) => {
+                    items.iter_mut().for_each(processed);
+                    items.len()
+                }
+                None => 0,
+            };
+            if count < TOTALS_FROM {
+                object.remove("tokens_used");
+                object.remove("changed");
+            }
+        }
+        "standardize_tags" => {
+            object.remove("hand_written_tags_kept");
+        }
+        _ => {}
+    }
 }
 
 /// The one sentence an agent without content gets for a result refused

@@ -1457,10 +1457,11 @@ fn a_private_item_gives_only_its_id_and_status() {
     );
     let agent = decoded(&responses[0]);
     for item in agent["items"].as_array().unwrap() {
+        // Without content every saved item answers `processed` (AUG-006).
         if item["file_id"] != open {
             assert_eq!(
                 item,
-                &json!({"status":"recorded","file_id":item["file_id"]})
+                &json!({"status":"processed","file_id":item["file_id"]})
             );
         }
     }
@@ -1502,7 +1503,7 @@ fn without_content_a_private_write_answers_alike_whether_or_not_it_changed_anyth
     );
     assert_eq!(
         decoded(&first[0]),
-        json!({"status":"recorded","file_id":day})
+        json!({"status":"processed","file_id":day})
     );
     // With content the write report stays.
     let with = mcp_session(
@@ -1796,4 +1797,119 @@ fn the_persons_fields_follow_the_file_through_a_new_identity() {
         );
         assert_eq!(refused["result"]["isError"], true, "{how:?}: {refused}");
     }
+}
+
+/// An agent's answer with `file_id`, ids, paths and times taken out.
+fn without_ids(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(object) => {
+            for key in ["file_id", "event_id", "run_id", "path", "time", "id"] {
+                object.remove(key);
+            }
+            for child in object.values_mut() {
+                *child = without_ids(child.take());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                *item = without_ids(item.take());
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
+#[test]
+fn without_content_an_agent_cannot_tell_the_persons_fields_and_none_are_sent() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a_mine.txt"), "the person's note").unwrap();
+    fs::write(fixture.path("b_other.txt"), "another note").unwrap();
+    let (port, calls) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    fixture.run("index");
+    let mine = id_of(&fixture, "a_mine.txt");
+    let other = id_of(&fixture, "b_other.txt");
+    let revision = fixture.run_args(&["file", "read", &mine.to_string()])["revision"].clone();
+    set_by_hand(
+        &fixture,
+        &mine.to_string(),
+        json!({"summary":"Mine.","model":"s","revision":revision}),
+    );
+    let agent = |name: &str, arguments: Value| -> Value {
+        let response = fixture.mcp_response(&["--allow-annotate"], name, arguments);
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    // One file at a time: the person's file is not sent to the model, and
+    // both answers are the same.
+    let before = calls.load(Ordering::SeqCst);
+    let kept = agent("summarize_file", json!({"file_id":mine,"model":"fake"}));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "the person's file was sent"
+    );
+    let recorded = agent("summarize_file", json!({"file_id":other,"model":"fake"}));
+    assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        without_ids(kept.clone()),
+        without_ids(recorded.clone()),
+        "{kept} {recorded}"
+    );
+    // A batch over both: alike item for item, no per-file counts or tokens.
+    fs::write(fixture.path("b_other.txt"), "another note, changed").unwrap();
+    fixture.run("index");
+    let batch = agent(
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize"}),
+    );
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{batch}");
+    assert_eq!(
+        without_ids(items[0].clone()),
+        without_ids(items[1].clone()),
+        "{batch}"
+    );
+    assert!(batch.get("tokens_used").is_none(), "{batch}");
+    assert!(batch.get("changed").is_none(), "{batch}");
+    assert_eq!(calls.load(Ordering::SeqCst), before + 2, "{batch}");
+    // The events of both files read alike, and so do their annotations.
+    let events = agent("list_events", json!({}));
+    let annotated: Vec<Value> = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "annotated")
+        .cloned()
+        .collect();
+    let of = |name: &str| -> Vec<Value> {
+        annotated
+            .iter()
+            .filter(|event| event["path"].as_str().unwrap_or_default().ends_with(name))
+            .map(|event| without_ids(event.clone()))
+            .collect()
+    };
+    let (of_mine, of_other) = (of("a_mine.txt"), of("b_other.txt"));
+    assert_eq!(of_mine.len(), 3, "{events}");
+    assert_eq!(of_mine[1..], of_other[..], "{events}");
+    let files = agent("list_files", json!({}));
+    let annotations: Vec<Value> = files["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| without_ids(file["annotation"].clone()))
+        .collect();
+    assert_eq!(annotations[0], annotations[1], "{files}");
+    // With content, the person still sees what happened.
+    let with = fixture.mcp_response(
+        &["--allow-annotate", "--allow-content"],
+        "summarize_file",
+        json!({"file_id":mine,"model":"fake"}),
+    );
+    assert!(with.to_string().contains("written by the person"), "{with}");
 }
