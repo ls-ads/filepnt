@@ -35,9 +35,22 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --locked check advisories bans sources
-      # Every action but a local ./ one is pinned to a full commit SHA (CORE-002).
+      # Every action but a local ./ one is pinned to a full commit SHA, in
+      # every `uses` form: block, list item, flow mapping, quoted key; in
+      # *.yml and *.yaml. A composite action's own steps are not checked
+      # (CORE-002).
       - name: actions are pinned
         run: |
-          if grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE "uses:\s*['\"]?\./|@[0-9a-f]{40}(['\"]?\s|['\"]?$)"; then
-            echo "pin every action to a full commit SHA"; exit 1
-          fi
+          python3 - <<'PY'
+          import glob, re, sys
+          key = re.compile(r"""(?:^|[\s{,-])(["']?)uses\1\s*:\s*(.*)$""")
+          ref = re.compile(r"""^(["']?)(?:\./[^"'\s,}#]*|[\w.-]+/[\w./-]+@[0-9a-f]{40})\1(?=$|[\s,}])""")
+          files = glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")
+          bad = [f"{name}:{number}: {line.rstrip()}"
+                 for name in sorted(files)
+                 for number, line in enumerate(open(name, encoding="utf-8"), 1)
+                 if (found := key.search(line)) and not ref.match(found.group(2))]
+          if bad:
+              print("\n".join(bad))
+              sys.exit("pin every action to a full commit SHA")
+          PY
