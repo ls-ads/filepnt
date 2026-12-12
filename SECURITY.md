@@ -12,6 +12,8 @@ The command line records its actor as `cli:terminal` when standard input is a te
 
 Data piped on stdin therefore counts as a script. Every command that reads JSON on stdin also takes it with `--file PATH`, so the person at a terminal can give it without a pipe. A pseudo-terminal passes for a terminal: anything that runs filepnt inside one counts as the person.
 
+These protections hold against an agent confined to MCP and against accidents. They do not hold against an agent with a shell, which can run filepnt in a terminal of its own as the person would.
+
 When the person runs a model over a field they wrote by hand, their text is kept as history. At a terminal the run lists those fields and asks first, unless `--yes`; `--plan` lists them and changes nothing.
 
 An annotation field with no recorded author was written before authors were kept. It counts as the person's until the person replaces it.
