@@ -2314,10 +2314,17 @@ fn earlier_registry_and_folder_names_are_migrated() {
 
     // A data folder named Filepnt by earlier versions becomes filepnt.
     let local = fixture.0.join("local");
-    fs::create_dir_all(local.join("Filepnt")).unwrap();
-    fs::write(local.join("Filepnt").join("marker"), "kept").unwrap();
+    // Where each system keeps per-user data: macOS under the home folder's
+    // Library/Application Support, the others in the folder the variables name.
+    let parent = if cfg!(target_os = "macos") {
+        local.join("Library/Application Support")
+    } else {
+        local.clone()
+    };
+    fs::create_dir_all(parent.join("Filepnt")).unwrap();
+    fs::write(parent.join("Filepnt").join("marker"), "kept").unwrap();
     let names = || -> Vec<String> {
-        fs::read_dir(&local)
+        fs::read_dir(&parent)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect()
@@ -2361,18 +2368,14 @@ fn earlier_registry_and_folder_names_are_migrated() {
         .output()
         .unwrap();
     assert!(status.status.success(), "{status:?}");
-    if !cfg!(target_os = "macos") {
-        let names: Vec<String> = fs::read_dir(&local)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(names.contains(&"filepnt".to_owned()), "{names:?}");
-        assert!(!names.contains(&"Filepnt".to_owned()), "{names:?}");
-        assert_eq!(
-            fs::read_to_string(local.join("filepnt").join("marker")).unwrap(),
-            "kept"
-        );
-    }
+    // A person's command renames the earlier folder, keeping what it held.
+    let names = names();
+    assert!(names.contains(&"filepnt".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Filepnt".to_owned()), "{names:?}");
+    assert_eq!(
+        fs::read_to_string(parent.join("filepnt").join("marker")).unwrap(),
+        "kept"
+    );
 }
 
 /// A loopback OpenAI-compatible endpoint that answers every task with the
