@@ -108,25 +108,9 @@ enum Command {
     #[command(name = "internal-models")]
     Models,
     /// Per-user setup: model profiles, converters, and the folders agents' powers may act on.
-    #[command(args_conflicts_with_subcommands = true)]
     Config {
         #[command(subcommand)]
-        action: Option<ConfigAction>,
-        /// Older form of `config set NAME`, kept while modelpnt moves to it.
-        #[arg(long, value_name = "NAME", hide = true)]
-        model: Option<String>,
-        #[arg(long, hide = true, requires = "model")]
-        endpoint: Option<String>,
-        #[arg(long, hide = true, requires = "model")]
-        model_id: Option<String>,
-        #[arg(long, hide = true, requires = "model")]
-        api_key_env: Option<String>,
-        #[arg(long, hide = true, requires = "model")]
-        env_file: Option<PathBuf>,
-        #[arg(long, hide = true, requires = "model", conflicts_with = "public")]
-        private: bool,
-        #[arg(long, hide = true, requires = "model")]
-        public: bool,
+        action: ConfigAction,
     },
     /// Mark a folder private or public.
     Folder {
@@ -724,6 +708,18 @@ fn normalized_arguments() -> Vec<std::ffi::OsString> {
             )
             .exit()
     }
+    if first == "config"
+        && arguments
+            .get(index + 1)
+            .is_some_and(|word| word.to_string_lossy().starts_with("--model"))
+    {
+        cli()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                "`filepnt config --model NAME` is now `filepnt config set NAME --endpoint URL --model ID --key-env VAR`",
+            )
+            .exit()
+    }
     if is_command(&first) {
         return arguments;
     }
@@ -1019,7 +1015,7 @@ fn run() -> Result<()> {
             *powers,
         )?),
         Command::Config {
-            action: Some(ConfigAction::Check { name }),
+            action: ConfigAction::Check { name },
             ..
         } => {
             let findings = config::findings(name.as_deref())?;
@@ -1030,23 +1026,14 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        Command::Config {
-            action,
-            model,
-            endpoint,
-            model_id,
-            api_key_env,
-            env_file,
-            private,
-            public,
-        } => Some(match action {
-            Some(ConfigAction::Path) => config::show_path()?,
-            Some(ConfigAction::List) => config::list()?,
-            Some(ConfigAction::Show { name }) => config::show(name)?,
-            Some(ConfigAction::Remove { name, yes }) => config::remove(name, *yes)?,
-            Some(ConfigAction::Edit) => config::edit()?,
-            Some(ConfigAction::Check { .. }) => unreachable!("handled above"),
-            Some(ConfigAction::Set {
+        Command::Config { action } => Some(match action {
+            ConfigAction::Path => config::show_path()?,
+            ConfigAction::List => config::list()?,
+            ConfigAction::Show { name } => config::show(name)?,
+            ConfigAction::Remove { name, yes } => config::remove(name, *yes)?,
+            ConfigAction::Edit => config::edit()?,
+            ConfigAction::Check { .. } => unreachable!("handled above"),
+            ConfigAction::Set {
                 name,
                 endpoint,
                 model,
@@ -1056,7 +1043,7 @@ fn run() -> Result<()> {
                 public,
                 path,
                 allow,
-            }) => {
+            } => {
                 if let Some(allow) = allow {
                     config::set_folder(Path::new(name), allow)?
                 } else if let Some(path) = path {
@@ -1073,24 +1060,6 @@ fn run() -> Result<()> {
                         },
                     )?
                 }
-            }
-            None => {
-                let name = model
-                    .as_deref()
-                    .context("name a config command; see filepnt config --help")?;
-                eprintln!(
-                    "filepnt: note: `config --model NAME` is the older form of `config set NAME --model ID --key-env VAR`"
-                );
-                config::set_model(
-                    name,
-                    config::ModelSettings {
-                        endpoint: endpoint.as_deref(),
-                        model_id: model_id.as_deref(),
-                        key_env: api_key_env.as_deref(),
-                        env_file: env_file.as_deref(),
-                        private: (*private || *public).then_some(*private),
-                    },
-                )?
             }
         }),
         _ => None,

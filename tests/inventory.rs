@@ -667,13 +667,13 @@ fn protected_model_calls_require_a_registered_private_profile() {
         let mut process = command();
         process.args([
             "config",
-            "--model",
+            "set",
             "test-profile",
             "--endpoint",
             endpoint,
-            "--model-id",
+            "--model",
             "test-model",
-            "--api-key-env",
+            "--key-env",
             "TEST_MODEL_KEY",
         ]);
         if private {
@@ -707,13 +707,13 @@ fn protected_model_calls_require_a_registered_private_profile() {
     assert_eq!(list["trusted_registry"], false);
     let config = |extra: &[&str]| {
         command()
-            .args(["config", "--model", "test-profile"])
+            .args(["config", "set", "test-profile"])
             .args(extra)
             .output()
             .unwrap()
     };
     // An existing profile changes only the fields given.
-    let output = config(&["--model-id", "other-model"]);
+    let output = config(&["--model", "other-model"]);
     assert!(output.status.success(), "{:?}", output);
     let updated: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(updated["status"], "updated");
@@ -724,11 +724,24 @@ fn protected_model_calls_require_a_registered_private_profile() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("interactive terminal"));
     assert!(config(&["--public"]).status.success());
     assert!(!config(&["--private", "--public"]).status.success());
-    let new = command()
-        .args(["config", "--model", "fresh"])
+    let new = command().args(["config", "set", "fresh"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&new.stderr).contains("pass --endpoint and --model"));
+    // The older `config --model NAME` form is gone; it names the new one.
+    let older = command()
+        .args([
+            "config",
+            "--model",
+            "fresh",
+            "--endpoint",
+            "http://127.0.0.1:1/v1",
+        ])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&new.stderr).contains("pass --endpoint and --model"));
+    assert_eq!(older.status.code(), Some(2), "{older:?}");
+    assert!(
+        String::from_utf8_lossy(&older.stderr).contains("config set NAME"),
+        "{older:?}"
+    );
     assert!(
         !command()
             .arg("configure-model")
@@ -1634,12 +1647,12 @@ fn mcp_powers_are_refused_by_name_and_content_needs_a_grant() {
     let output = configure
         .args([
             "config",
-            "--model",
+            "set",
             "local",
             "--endpoint",
             "http://127.0.0.1:18002/v1",
         ])
-        .args(["--model-id", "test-model", "--api-key-env", "SECRET_NAME"])
+        .args(["--model", "test-model", "--key-env", "SECRET_NAME"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
@@ -2084,19 +2097,17 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
         text
     );
 
-    // The older form still works while modelpnt moves to config set.
-    let legacy = output(config().args([
-        "--model",
+    let added = output(config().args([
+        "set",
         "older",
         "--endpoint",
         "http://127.0.0.1:18002/v1",
-        "--model-id",
+        "--model",
         "m",
-        "--api-key-env",
+        "--key-env",
         "OLD_KEY",
     ]));
-    assert!(legacy.status.success(), "{legacy:?}");
-    assert!(String::from_utf8_lossy(&legacy.stderr).contains("older form"));
+    assert!(added.status.success(), "{added:?}");
 
     // config check reports a missing key variable and exits 1.
     let checked = output(config().args(["check", "older"]).env_remove("OLD_KEY"));
