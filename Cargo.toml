@@ -38,4 +38,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 # operating system reports, so the integration tests can exercise trusted
 # configuration without touching the real per-user config. Never enable it
 # in a build you install; it would let an environment variable confer trust.
+# A release build with it refuses to compile (CORE-003).
 test-trust = []

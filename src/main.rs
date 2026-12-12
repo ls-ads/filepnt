@@ -1,3 +1,8 @@
+// The test seam lets an environment variable confer trust; a release build
+// must never carry it (CORE-003).
+#[cfg(all(feature = "test-trust", not(debug_assertions)))]
+compile_error!("test-trust is a test seam and cannot be built in release; build without it");
+
 mod annotations;
 mod config;
 mod content;
@@ -710,6 +715,19 @@ fn normalized_arguments() -> Vec<std::ffi::OsString> {
             )
             .exit()
     }
+    // The internal names are how `noun verb` is parsed, not commands of
+    // their own: typed directly they are refused (A8).
+    if first.to_string_lossy().starts_with("internal-") {
+        cli()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                format!(
+                    "there is no command `{}`; run filepnt --help",
+                    first.to_string_lossy()
+                ),
+            )
+            .exit()
+    }
     if first == "save-standardized-tags" {
         cli()
             .error(
@@ -1201,7 +1219,11 @@ fn run() -> Result<()> {
         Some(path) => path,
         None => folders::data_dir()?.join("inventory.sqlite3"),
     };
-    let mut inventory = inventory::Inventory::open(&db, &root)?;
+    let mut inventory = if matches!(command, Command::Mcp { .. }) {
+        inventory::Inventory::open_for_agent(&db, &root)?
+    } else {
+        inventory::Inventory::open(&db, &root)?
+    };
     let private_root = policy::private_root(inventory.root())?;
     if let Some(path) = &args.adapters {
         policy::check_config_path(path)?;

@@ -1,0 +1,57 @@
+//! Checks run against a build without the test seam (CORE-003): the real
+//! OS config lookup is used, so allowances planted through environment
+//! variables, the seam's own included, are never honoured. Run with plain
+//! `cargo test`; the build these run against has no `test-trust`.
+#![cfg(not(feature = "test-trust"))]
+
+use std::{
+    fs,
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[test]
+fn decoy_allowances_are_never_honoured_without_the_seam() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("filepnt-seamfree-{}-{stamp}", std::process::id()));
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let key = root
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let allowance = format!("[folder {key}]\nallow = content\n");
+    let decoy = dir.join("decoy");
+    for folder in [
+        decoy.join("seam").join("config").join("filepnt"),
+        decoy.join("home"),
+        decoy.join("appdata").join("filepnt"),
+        decoy.join("xdg").join("filepnt"),
+        decoy.join("unix").join(".config").join("filepnt"),
+    ] {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.ini"), &allowance).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_filepnt"))
+        .env("FILEPNT_TEST_OS_HOME", decoy.join("seam"))
+        .env("FILEPNT_HOME", decoy.join("home"))
+        .env("APPDATA", decoy.join("appdata"))
+        .env("XDG_CONFIG_HOME", decoy.join("xdg"))
+        .env("HOME", decoy.join("unix"))
+        .arg("--root")
+        .arg(&root)
+        .arg("--db")
+        .arg(dir.join("inventory.sqlite3"))
+        .args(["mcp", "--allow-content"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("never read for allowances"), "{message}");
+    let _ = fs::remove_dir_all(&dir);
+}

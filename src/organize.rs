@@ -44,6 +44,15 @@ const SCHEMES: &[(&str, &str, &[&str])] = &[
     ("other", "other", &["extension"]),
 ];
 
+/// Whether a scheme's target paths come from tags read inside the files
+/// (EXIF make, model and capture date; audio artist, album and disc): those
+/// paths are content (convention 8.2).
+pub(crate) fn uses_embedded_tags(scheme: &str) -> bool {
+    SCHEMES
+        .iter()
+        .any(|(name, kind, _)| *name == scheme && matches!(*kind, "image" | "audio"))
+}
+
 pub fn schemes() -> Value {
     json!(
         SCHEMES

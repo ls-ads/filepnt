@@ -22,6 +22,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --features test-trust -- -D warnings
       - run: cargo test --locked --features test-trust
+      # The seam-free build: the real OS lookup ignores every decoy (CORE-003).
+      - run: cargo test --locked --test seam_free
 
   dependencies:
     runs-on: ubuntu-latest

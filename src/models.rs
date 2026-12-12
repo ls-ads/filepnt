@@ -74,8 +74,12 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<String> {
 /// Profiles and converters, as `filepnt model list` and MCP `list_models` show them.
 pub(crate) fn list() -> Result<Value> {
     let mut listed = config::list()?;
+    // Profiles are the rows, under `items` (A2); the whole list is one page.
     if let Some(object) = listed.as_object_mut() {
         object.remove("folders");
+        if let Some(models) = object.remove("models") {
+            object.insert("items".into(), models);
+        }
     }
     Ok(listed)
 }

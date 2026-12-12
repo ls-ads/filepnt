@@ -14,6 +14,7 @@ const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "20
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const LIST_TTL_MS: u64 = 3_600_000;
 const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
@@ -79,6 +80,7 @@ pub struct Permissions {
 }
 
 pub fn serve(inventory: &mut Inventory, permissions: Permissions) -> Result<()> {
+    inventory.agent = true;
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -338,7 +340,7 @@ fn without_content(value: &mut Value) {
 /// Model profiles as an agent may see them: no endpoints, key variables or
 /// paths (convention 5.2).
 fn agent_models(list: &Value) -> Value {
-    let models: Vec<Value> = list["models"]
+    let models: Vec<Value> = list["items"]
         .as_array()
         .into_iter()
         .flatten()
@@ -352,7 +354,7 @@ fn agent_models(list: &Value) -> Value {
         .flatten()
         .map(|converter| &converter["name"])
         .collect();
-    json!({"models":models,"converters":converters,"trusted_registry":list["trusted_registry"]})
+    json!({"items":models,"converters":converters,"trusted_registry":list["trusted_registry"]})
 }
 
 /// A caller's submission: `{revision, model, result}` taken from the flat
@@ -383,6 +385,13 @@ fn required_power(name: &str, arguments: &Value) -> Option<&'static str> {
             } else {
                 "--allow-annotate"
             })
+        }
+        "plan_organization"
+            if arguments["scheme"]
+                .as_str()
+                .is_some_and(organize::uses_embedded_tags) =>
+        {
+            Some("--allow-content")
         }
         "env_names" => Some("--allow-env-names"),
         "apply_plan" => Some("--allow-apply"),
@@ -655,6 +664,10 @@ fn dispatch(inventory: &mut Inventory, request: &Value, permissions: Permissions
     let capabilities = json!({"tools":{"listChanged":false}});
     let modern = params["_meta"][VERSION_KEY].as_str();
     if let Some(version) = modern {
+        // A stateless request names its client itself (A10).
+        if let Some(client) = params["_meta"][CLIENT_KEY]["name"].as_str() {
+            set_actor(Some(client));
+        }
         if !MODERN_VERSIONS.contains(&version) {
             return Some(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":UNSUPPORTED_VERSION,
@@ -747,7 +760,13 @@ fn common(
                     json!({"content":content})
                 }
                 Err(err) => {
-                    json!({"isError":true,"content":[{"type":"text","text":crate::error_line(&err)}]})
+                    // The config file is named, not located: no absolute path
+                    // reaches an agent (A9).
+                    let mut text = crate::error_line(&err);
+                    if let Ok(path) = crate::config::path() {
+                        text = text.replace(&path.display().to_string(), "filepnt's config file");
+                    }
+                    json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }
             })
         }
@@ -792,6 +811,19 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         inventory.begin_write(message.as_deref())?;
     }
     let mut result = dispatch_call(inventory, name, &arguments)?;
+    // A plan the person built from embedded tags keeps its targets from an
+    // agent without content: they spell out those tags (convention 8.2).
+    if name == "show_plan"
+        && !p.content
+        && result["scheme"]["preset"]
+            .as_str()
+            .is_some_and(organize::uses_embedded_tags)
+        && let Some(items) = result["items"].as_array_mut()
+    {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("target");
+        }
+    }
     crate::paging::check_page(name, had_cursor, &result)?;
     // A private item stays id and status only (convention 13.11).
     if write
@@ -840,6 +872,13 @@ pub(crate) fn shape(
         }
         _ => {}
     }
+    // Lists short enough to be whole still say so with next_cursor (A1).
+    if UNPAGED_LISTS.contains(&name)
+        && let Some(object) = result.as_object_mut()
+    {
+        object.remove("next_after");
+        object.insert("next_cursor".into(), Value::Null);
+    }
     if !content {
         without_content(&mut result);
     }
@@ -864,8 +903,13 @@ pub(crate) fn shape(
     result
 }
 
+/// Lists that always fit one page.
+const UNPAGED_LISTS: [&str; 4] = ["list_tasks", "list_jobs", "list_schemes", "list_models"];
+
 /// Who calls over MCP, recorded as `mcp:CLIENTNAME` (convention A10).
-static ACTOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Set by `initialize`, or by each request of the stateless protocol, which
+/// carries the client in its `_meta`.
+static ACTOR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 fn set_actor(client: Option<&str>) {
     let name: String = client
@@ -882,11 +926,17 @@ fn set_actor(client: Option<&str>) {
         .collect();
     let name = name.trim_matches('-');
     let name = if name.is_empty() { "unknown" } else { name };
-    let _ = ACTOR.set(format!("mcp:{name}"));
+    if let Ok(mut actor) = ACTOR.lock() {
+        *actor = format!("mcp:{name}");
+    }
 }
 
-fn actor() -> &'static str {
-    ACTOR.get().map_or("mcp:unknown", String::as_str)
+fn actor() -> String {
+    ACTOR
+        .lock()
+        .ok()
+        .filter(|actor| !actor.is_empty())
+        .map_or_else(|| "mcp:unknown".to_owned(), |actor| actor.clone())
 }
 
 fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Result<Value> {
@@ -916,8 +966,8 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
     };
     let cursor = || Ok::<_, anyhow::Error>(integer("after", 0, 0, i64::MAX as u64)? as i64);
     match Some(name) {
-        Some("index") => inventory.scan_with_scope(actor(), boolean("recursive")?),
-        Some("start_index") => inventory.start_index(actor(), boolean("recursive")?),
+        Some("index") => inventory.scan_with_scope(&actor(), boolean("recursive")?),
+        Some("start_index") => inventory.start_index(&actor(), boolean("recursive")?),
         Some("status") => inventory.status(),
         Some("check") => inventory.check(),
         Some("prune") => {
@@ -933,7 +983,7 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
         Some("annotate_files") => tasks::run_batch(
             inventory,
             serde_json::from_value(arguments.clone())?,
-            actor(),
+            &actor(),
         ),
         Some("show_run") => inventory.run_status(id("run_id")?),
         Some("list_files") => {
@@ -957,28 +1007,28 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
             inventory.plans(cursor()?, integer("limit", 50, 0, u32::MAX.into())? as u32)
         }
         Some("plan_organization") => {
-            inventory.plan(string("scheme")?, arguments["order"].as_str(), actor())
+            inventory.plan(string("scheme")?, arguments["order"].as_str(), &actor())
         }
         Some("show_plan") => inventory.show_plan_page(
             id("plan_id")?,
             cursor()?,
             integer("limit", 50, 0, u32::MAX.into())? as u32,
         ),
-        Some("revert_plan") => inventory.undo(id("plan_id")?, actor()),
+        Some("revert_plan") => inventory.undo(id("plan_id")?, &actor()),
         Some("list_jobs") => inventory.jobs(),
         Some("list_models") => models::list(),
         Some("standardize_tags") => standardize::run(
             inventory,
             string("model")?,
             arguments["budget_tokens"].as_u64(),
-            actor(),
+            &actor(),
         ),
         Some("submit_task") if arguments["task"] == "standardize_tags" => {
             ensure!(
                 arguments.get("file_id").is_none(),
                 "standardize_tags is for the whole inventory; leave out file_id"
             );
-            standardize::submit(inventory, submission(arguments)?, actor())
+            standardize::submit(inventory, submission(arguments)?, &actor())
         }
         Some(name @ ("summarize_file" | "tag_file" | "classify_file")) => {
             let task = tasks::Tasks::one(match name {
@@ -992,7 +1042,7 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
                 tasks::FileTarget::Id(id("file_id")?),
                 task,
                 options,
-                actor(),
+                &actor(),
             )
         }
         Some("submit_task") => tasks::submit(
@@ -1000,7 +1050,7 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
             id("file_id")?,
             string("task")?.parse()?,
             submission(arguments)?,
-            actor(),
+            &actor(),
         ),
         Some("env_names") => policy::env_names(inventory.root(), Path::new(string("path")?)),
         Some("read_file") => inventory.read_file(
@@ -1018,7 +1068,7 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
         Some("set_annotation") => inventory.annotate_file(
             id("file_id")?,
             serde_json::from_value(arguments["annotation"].clone())?,
-            actor(),
+            &actor(),
             match arguments.get("expect_version") {
                 None | Some(Value::Null) => None,
                 Some(version) => Some(
@@ -1028,11 +1078,11 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
                 ),
             },
         ),
-        Some("apply_plan") => inventory.apply(id("plan_id")?, actor()),
+        Some("apply_plan") => inventory.apply(id("plan_id")?, &actor()),
         Some("add_job") => {
-            inventory.install(integer("minutes", 0, 0, u32::MAX.into())? as u32, actor())
+            inventory.install(integer("minutes", 0, 0, u32::MAX.into())? as u32, &actor())
         }
-        Some("remove_job") => inventory.uninstall(string("job_id")?, actor()),
+        Some("remove_job") => inventory.uninstall(string("job_id")?, &actor()),
         _ => bail!("unknown tool: {name}"),
     }
 }

@@ -365,6 +365,18 @@ pub fn env_names(root: &Path, path: &Path) -> Result<serde_json::Value> {
         path.file_name()
             .context("expected an environment filename")?,
     );
+    // A model profile's key file is not inspected, and no profile's key
+    // variable is named, whichever file holds it (A14).
+    let profiles = crate::config::load()?;
+    let target = std::fs::canonicalize(root.join(path)).ok();
+    if profiles.models.iter().any(|model| {
+        model
+            .env_file
+            .as_deref()
+            .is_some_and(|file| target.is_some() && std::fs::canonicalize(file).ok() == target)
+    }) {
+        bail!("this file holds a model profile's key, so env-names does not inspect it");
+    }
     let file = open_regular(&dir, filename).context("open environment file")?;
     let mut text = String::new();
     file.take(MAX_ENV_BYTES + 1)
@@ -373,7 +385,13 @@ pub fn env_names(root: &Path, path: &Path) -> Result<serde_json::Value> {
     if text.len() as u64 > MAX_ENV_BYTES {
         bail!("environment file exceeds the inspection size limit");
     }
-    let names = variable_names(&text)?;
+    let mut names = variable_names(&text)?;
+    names.retain(|name| {
+        !profiles
+            .models
+            .iter()
+            .any(|model| model.key_env.as_deref() == Some(*name))
+    });
     Ok(
         serde_json::json!({"sensitive": true, "sensitivity_reason": "environment_configuration", "names": names}),
     )

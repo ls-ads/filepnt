@@ -24,6 +24,9 @@ pub struct Inventory {
     pub(crate) root_key: Vec<u8>,
     pub(crate) database: PathBuf,
     pub(crate) adapters: crate::content::Adapters,
+    /// Whether an agent is reading over MCP; the person sees detected
+    /// sensitivity at once, an agent from the next scan (SAFE-007).
+    pub(crate) agent: bool,
 }
 
 #[cfg(unix)]
@@ -144,6 +147,17 @@ fn platform_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
 
 impl Inventory {
     pub fn open(database: &Path, root: &Path) -> Result<Self> {
+        Self::open_with(database, root, true)
+    }
+
+    /// Open for an agent: an inventory an earlier filepnt made is refused
+    /// rather than upgraded, so starting `filepnt mcp` changes nothing of the
+    /// person's (MCP-002).
+    pub fn open_for_agent(database: &Path, root: &Path) -> Result<Self> {
+        Self::open_with(database, root, false)
+    }
+
+    fn open_with(database: &Path, root: &Path, upgrade: bool) -> Result<Self> {
         let root = root.canonicalize().context("resolve inventory root")?;
         if policy::private_storage(&root) {
             bail!("private result storage cannot be inventoried");
@@ -174,8 +188,14 @@ impl Inventory {
             bail!("database must be a regular file");
         }
 
+        let existed = database.exists();
         let db = Connection::open(&database)?;
         db.busy_timeout(Duration::from_secs(5))?;
+        if !upgrade && existed && crate::annotations::needs_upgrade(&db)? {
+            bail!(
+                "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first"
+            );
+        }
         db.execute_batch(include_str!("schema.sql"))?;
         let has_message: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",
@@ -206,6 +226,7 @@ impl Inventory {
             root_key,
             database,
             adapters: crate::content::Adapters::default(),
+            agent: false,
         })
     }
 
@@ -384,6 +405,27 @@ impl Inventory {
         )
     }
 
+    /// An error as the ledger keeps it: paths inside the folder are written
+    /// relative to it, and the database by name, so no absolute path is
+    /// stored or shown (A9).
+    fn relative_error(&self, error: &anyhow::Error) -> String {
+        let mut text = format!("{error:#}");
+        for (absolute, shown) in [
+            (
+                self.database.display().to_string(),
+                "the inventory database",
+            ),
+            (
+                format!("{}{}", self.root.display(), std::path::MAIN_SEPARATOR),
+                "",
+            ),
+            (self.root.display().to_string(), "."),
+        ] {
+            text = text.replace(&absolute, shown);
+        }
+        text
+    }
+
     fn complete_scan(&mut self, run: i64, actor: &str, recursive: bool) -> Result<Value> {
         let started = std::time::Instant::now();
         match self.snapshot(run, actor, recursive) {
@@ -393,7 +435,7 @@ impl Inventory {
                 self.db.execute(
                     "INSERT INTO events (root, run, actor, kind, path)
                      VALUES (?1, ?2, ?3, 'scan_failed', ?4)",
-                    params![self.root_key, run, actor, format!("{error:#}")],
+                    params![self.root_key, run, actor, self.relative_error(&error)],
                 )?;
                 Err(error)
             }
@@ -577,7 +619,12 @@ impl Inventory {
              SELECT ?1, ?2, ?3, CASE WHEN f.id IS NULL THEN 'added' ELSE 'modified' END,
                     p.path, p.native_path, f.metadata, p.metadata
              FROM pending p LEFT JOIN files f ON f.root = ?1 AND f.native_path = p.native_path
-             WHERE f.id IS NULL OR f.metadata <> p.metadata",
+             WHERE f.id IS NULL OR (f.metadata <> p.metadata
+                 -- Flagging a file found sensitive while reading is no change of
+                 -- its own: a marked file has no such event either (8.2a).
+                 AND NOT (json_extract(p.metadata,'$.sensitivity_reason')='detected_content'
+                     AND json_remove(f.metadata,'$.sensitive','$.sensitivity_reason','$.format')
+                       = json_remove(p.metadata,'$.sensitive','$.sensitivity_reason','$.format')))",
             params![self.root_key, run, actor],
         )?;
         tx.execute(
@@ -617,7 +664,8 @@ impl Inventory {
         mut visit: impl FnMut(Record) -> Result<bool>,
     ) -> Result<()> {
         let mut statement = self.db.prepare(
-            "SELECT f.id, f.path, f.metadata, a.data FROM files f
+            "SELECT f.id, f.path, f.metadata, a.data, EXISTS(SELECT 1 FROM detected_sensitive d
+                 WHERE d.root=f.root AND d.native_path=f.native_path) FROM files f
              LEFT JOIN file_annotations a ON a.identity=json_extract(f.metadata,'$.platform.identity')
              WHERE f.root = ?1 AND f.id > ?2 ORDER BY f.id LIMIT ?3",
         )?;
@@ -629,6 +677,15 @@ impl Inventory {
             let private = privacy.file_root(&self.root.join(&path))?.is_some();
             if private && let Some(metadata) = metadata.as_object_mut() {
                 metadata.remove("format");
+            }
+            if !self.agent
+                && metadata["sensitive"] != true
+                && row.get::<_, bool>(4)?
+                && let Some(fields) = metadata.as_object_mut()
+            {
+                fields.insert("sensitive".into(), json!(true));
+                fields.insert("sensitivity_reason".into(), json!("detected_content"));
+                fields.remove("format");
             }
             let sensitive = metadata["sensitive"] == true;
             let annotation = match row.get::<_, Option<String>>(3)? {

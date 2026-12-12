@@ -106,7 +106,7 @@ fn lower_case(directory: &Path) {
 /// The config folder the operating system reports, ignoring every
 /// environment variable. Trust is honoured only from here.
 pub(crate) fn os_config_dir() -> Result<PathBuf> {
-    #[cfg(feature = "test-trust")]
+    #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {
         return Ok(home.join("config").join(NAME));
     }
@@ -129,7 +129,7 @@ pub(crate) fn os_config_dir() -> Result<PathBuf> {
 /// The data folder the operating system reports, ignoring every
 /// environment variable.
 pub(crate) fn os_data_dir() -> Result<PathBuf> {
-    #[cfg(feature = "test-trust")]
+    #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {
         return Ok(home.join("data").join(NAME));
     }

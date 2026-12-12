@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use regex::Regex;
 use rusqlite::params;
@@ -355,9 +355,8 @@ pub struct Annotation {
     summary: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
-    /// A boolean; the strings used by earlier versions are still accepted.
     #[serde(default)]
-    sexual_content: Option<Value>,
+    sexual_content: Option<bool>,
     #[serde(default)]
     private_info: Option<bool>,
     model: String,
@@ -366,17 +365,7 @@ pub struct Annotation {
 
 impl Annotation {
     fn into_update(self) -> Result<(String, String, Update)> {
-        let sexual_content = match self.sexual_content {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(value)) => Some(value),
-            Some(Value::String(text)) => match text.as_str() {
-                "present" => Some(true),
-                "absent" => Some(false),
-                "unknown" => None,
-                _ => bail!("sexual_content must be a boolean"),
-            },
-            Some(_) => bail!("sexual_content must be a boolean"),
-        };
+        let sexual_content = self.sexual_content;
         Ok((
             self.revision,
             self.model,
@@ -571,6 +560,12 @@ impl Inventory {
             }
         };
         let total = text.chars().count();
+        // A page that starts past the end means the file shrank since the
+        // cursor or offset was given: refuse rather than return nothing (A11).
+        ensure!(
+            offset == 0 || offset < total,
+            "this file is now {total} characters, so offset {offset} is past its end; it changed since that page, so read it again from the start"
+        );
         let page: String = text.chars().skip(offset).take(limit).collect();
         let next = offset.saturating_add(page.chars().count());
         let mut annotation = Value::Null;
@@ -605,20 +600,14 @@ impl Inventory {
     }
 
     fn flag_sensitive(&self, file: i64, path: &Path) -> Result<Value> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute(
+        // Only the fact is kept: the file is withheld from now on, and the
+        // next scan flags it as a marked file is flagged (format withheld, no
+        // event of its own). Until then an agent's view does not change, so
+        // its own batch cannot tell detection from a marker (convention 8.2a).
+        self.db.execute(
             "INSERT OR IGNORE INTO detected_sensitive VALUES (?1,?2)",
             params![self.root_key, path_key(path)],
         )?;
-        // Recorded as a marked file is: flagged, format withheld, and no event
-        // of its own, so an agent without content cannot tell detection from
-        // a marker (convention 8.2a). detected_sensitive keeps the fact.
-        tx.execute(
-            "UPDATE files SET metadata=json_set(metadata,'$.sensitive',json('true'),
-             '$.sensitivity_reason','detected_content','$.format',NULL) WHERE id=?1",
-            [file],
-        )?;
-        tx.commit()?;
         Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}))
     }
 
@@ -694,7 +683,10 @@ impl Inventory {
         }
         let mut data = match store.get(&identity)? {
             Some((stored, data)) if stored == revision => data,
-            _ => json!({}),
+            // A new revision starts again, but what the person wrote for the
+            // earlier one is kept as history (convention 13.8).
+            Some((_, earlier)) => annotations::carry_history(&earlier),
+            None => json!({}),
         };
         // Each change to a revision's annotation counts one version; a new
         // revision starts again (convention 7.10).
@@ -706,33 +698,47 @@ impl Inventory {
                 "this annotation is at version {version}, not {expected}; read it again before changing it"
             );
         }
-        // What the person wrote by hand for this revision is theirs: an
-        // agent's result never replaces it (convention 13.8, section 9).
-        let by_person = data["actor"] == "cli"
-            && data["profile"]
-                .as_str()
-                .is_none_or(|written| written == crate::models::CALLER);
-        if by_person && actor.starts_with("mcp:") {
-            bail!(
-                "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
-            );
+        // What the person wrote by hand is theirs, field by field: an agent's
+        // result never replaces it (convention 13.8, section 9).
+        if actor.starts_with("mcp:") {
+            let touched = [
+                ("summary", update.summary.is_some()),
+                ("tags", update.tags.is_some()),
+                ("sexual_content", update.sexual_content.is_some()),
+                ("private_info", update.private_info.is_some()),
+            ];
+            if touched
+                .iter()
+                .any(|(field, set)| *set && annotations::by_person(&data, field))
+            {
+                bail!(
+                    "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
+                );
+            }
         }
         annotations::normalize(&mut data);
         let fields = data
             .as_object_mut()
             .context("annotation must be an object")?;
+        let author = json!({"actor":actor,"profile":profile,"model":model});
+        let mut written = Vec::new();
         if let Some(summary) = update.summary {
             fields.insert("summary".into(), json!(summary.trim()));
+            written.push("summary");
         }
         if let Some(tags) = update.tags {
             fields.insert("tags".into(), json!(tags));
+            written.push("tags");
         }
         if let Some(flag) = update.sexual_content {
             fields.insert("sexual_content".into(), json!(flag));
+            written.push("sexual_content");
         }
         if let Some(flag) = update.private_info {
             fields.insert("private_info".into(), json!(flag));
+            written.push("private_info");
         }
+        annotations::record_authors(fields, &written, &author);
         // The model the endpoint or caller reported, the profile that ran it
         // (or `caller`), and who asked (convention 13.7).
         fields.insert("model".into(), json!(model));

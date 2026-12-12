@@ -165,6 +165,76 @@ pub(crate) fn normalize(data: &mut Value) {
     }
 }
 
+/// The annotated fields, each with who wrote it.
+pub(crate) const FIELDS: [&str; 4] = ["summary", "tags", "sexual_content", "private_info"];
+
+/// Most earlier revisions of the person's own text an annotation keeps.
+const HISTORY: usize = 8;
+
+fn written_by_person(author: &Value) -> bool {
+    author["actor"] == "cli"
+        && author["profile"]
+            .as_str()
+            .is_none_or(|profile| profile == crate::models::CALLER)
+}
+
+/// Whether the person wrote this field by hand. Records from before
+/// per-field authors fall back to the record's own actor and profile.
+pub(crate) fn by_person(data: &Value, field: &str) -> bool {
+    if data.get(field).is_none_or(Value::is_null) {
+        return false;
+    }
+    match data["authors"].get(field) {
+        Some(author) => written_by_person(author),
+        None => data.get("authors").is_none() && written_by_person(data),
+    }
+}
+
+/// Note who wrote each field just written, keeping earlier authors of the rest.
+pub(crate) fn record_authors(
+    fields: &mut serde_json::Map<String, Value>,
+    written: &[&str],
+    author: &Value,
+) {
+    let legacy = json!({"actor":fields.get("actor"),"profile":fields.get("profile"),
+        "model":fields.get("model")});
+    let had_authors = fields.contains_key("authors");
+    let mut authors = fields
+        .remove("authors")
+        .and_then(|authors| authors.as_object().cloned())
+        .unwrap_or_default();
+    for field in FIELDS {
+        if written.contains(&field) {
+            authors.insert(field.into(), author.clone());
+        } else if !had_authors && fields.get(field).is_some_and(|value| !value.is_null()) {
+            authors.insert(field.into(), legacy.clone());
+        }
+    }
+    fields.insert("authors".into(), Value::Object(authors));
+}
+
+/// A fresh record for a new revision, keeping as history what the person
+/// wrote for the earlier one and the history it already had.
+pub(crate) fn carry_history(earlier: &Value) -> Value {
+    let mut history: Vec<Value> = earlier["history"].as_array().cloned().unwrap_or_default();
+    let kept: serde_json::Map<String, Value> = FIELDS
+        .iter()
+        .filter(|field| by_person(earlier, field))
+        .map(|field| ((*field).to_owned(), earlier[*field].clone()))
+        .collect();
+    if !kept.is_empty() {
+        let mut entry = Value::Object(kept);
+        entry["recorded_for"] = earlier["observed"].clone();
+        history.insert(0, entry);
+    }
+    history.truncate(HISTORY);
+    if history.is_empty() {
+        json!({})
+    } else {
+        json!({ "history": history })
+    }
+}
+
 /// Whether an annotation still describes the file as last scanned.
 pub(crate) fn is_current(data: &Value, metadata: &Value) -> bool {
     data.get("observed")
@@ -199,6 +269,37 @@ impl Inventory {
             None => Store::Main(&self.db),
         })
     }
+}
+
+/// Whether an inventory still holds what an earlier version wrote: the
+/// per-inventory annotation table, the old job table, old move revisions or
+/// events without their message column.
+pub(crate) fn needs_upgrade(db: &Connection) -> Result<bool> {
+    let table = |name: &str| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )?)
+    };
+    if table("annotations")? || table("job_files")? {
+        return Ok(true);
+    }
+    if table("events")?
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
+    Ok(table("moves")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM moves WHERE revision LIKE '%SystemTime {%')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
 }
 
 /// Move annotations from the per-inventory table used by earlier versions
