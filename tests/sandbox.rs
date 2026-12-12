@@ -75,7 +75,15 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
 fn test_modules(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find("#[cfg(test)]\nmod ") {
+    // Line ends may be CRLF where the checkout converts them.
+    while let Some(at) = text[from..].find("#[cfg(test)]") {
+        if !text[from + at + "#[cfg(test)]".len()..]
+            .trim_start()
+            .starts_with("mod ")
+        {
+            from += at + 1;
+            continue;
+        }
         let start = from + at;
         let Some(open) = text[start..].find('{') else {
             break;
@@ -216,6 +224,8 @@ fn the_guard_finds_a_test_module_and_its_end() {
     assert_eq!(modules.len(), 1);
     assert!(modules[0].contains("fn b"));
     assert!(!modules[0].contains("after"));
+    let crlf = text.replace('\n', "\r\n");
+    assert_eq!(test_modules(&crlf).len(), 1, "a CRLF checkout");
     assert!(protected("Path") && protected("path") && protected("UserProfile"));
     assert!(!protected("FILEPNT_HOME"));
 }

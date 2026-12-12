@@ -119,6 +119,19 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    /// Whether the file now at `path` was created at another time than the
+    /// file this record was written for: a later file reusing its identity.
+    /// Unknown when either time is missing, and then not reused.
+    pub(crate) fn reused_at(&self, path: &Path) -> bool {
+        let Some(recorded) = self.data["observed"]["created_ns"].as_str() else {
+            return false;
+        };
+        std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|metadata| crate::inventory::timestamp(metadata.created()))
+            .is_some_and(|now| now != recorded)
+    }
+
     /// Whether it holds any field the person wrote.
     pub(crate) fn persons(&self) -> bool {
         FIELDS.iter().any(|field| by_person(&self.data, field))
@@ -267,10 +280,13 @@ impl Store<'_> {
             }
         };
         for kept in self.kept(&format!("{columns} WHERE identity=?1"), [identity])? {
+            // A later file that reuses the identity at the same path, as a
+            // freed inode is, is told apart by its creation time (AUG-007).
             if kept
                 .path
                 .as_deref()
                 .is_some_and(|stored| same_path(stored, &text))
+                && !kept.reused_at(path)
             {
                 found.own = Some(kept);
             } else {
@@ -296,15 +312,16 @@ impl Store<'_> {
                 let large =
                     revision_len(&kept.revision).is_some_and(|len| len >= CONTENT_MATCH_MIN);
                 // Its file is gone from where it was kept: nothing there, or
-                // another file.
+                // another file, even one that reuses its identity.
                 let gone = kept.path.as_deref().is_some_and(|old| {
                     inside(old, root)
-                        && std::fs::symlink_metadata(old).map_or(true, |metadata| {
-                            crate::inventory::platform_metadata(Path::new(old), &metadata)
-                                ["identity"]
-                                .as_str()
-                                != Some(kept.identity.as_str())
-                        })
+                        && (kept.reused_at(Path::new(old))
+                            || std::fs::symlink_metadata(old).map_or(true, |metadata| {
+                                crate::inventory::platform_metadata(Path::new(old), &metadata)
+                                    ["identity"]
+                                    .as_str()
+                                    != Some(kept.identity.as_str())
+                            }))
                 });
                 if large && gone {
                     add(&mut found, kept);
@@ -1270,6 +1287,32 @@ mod tests {
     /// The one lookup: the file's own record is the one under its identity
     /// at its path; every other that could be its is listed, never taken
     /// (AUG-007).
+    /// A record whose file was created at another time than the file now at
+    /// its path, as when a freed inode is reused, is not that file's own
+    /// (AUG-007). Without a recorded time it cannot tell, and is not reused.
+    #[test]
+    fn a_later_file_reusing_an_identity_is_told_apart_by_its_creation_time() {
+        let dir = std::env::temp_dir().join(format!("filepnt-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "now").unwrap();
+        let created = std::fs::metadata(&file)
+            .ok()
+            .and_then(|metadata| crate::inventory::timestamp(metadata.created()));
+        let kept = |observed: Value| Kept {
+            identity: "1:2".into(),
+            revision: String::new(),
+            data: json!({"observed":observed}),
+            path: Some(path_text(&file)),
+        };
+        if let Some(created) = created {
+            assert!(!kept(json!({"created_ns":created})).reused_at(&file));
+            assert!(kept(json!({"created_ns":"1"})).reused_at(&file));
+        }
+        assert!(!kept(json!({})).reused_at(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_files_own_record_is_its_identity_at_its_path_and_the_rest_only_could_be() {
         let db = Connection::open_in_memory().unwrap();

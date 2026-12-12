@@ -564,5 +564,8 @@ mod tests {
         let path = colors_path().expect("a config folder");
         assert_eq!(path.file_name().unwrap(), "colors.ini");
         assert_eq!(path.parent(), folders::config_dir().ok().as_deref());
+        // In a unit test that folder is the test process's own, never the
+        // person's (CORE-003).
+        assert!(path.starts_with(folders::unit_test_home()), "{path:?}");
     }
 }

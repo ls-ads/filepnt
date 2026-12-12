@@ -24,7 +24,19 @@ fn home() -> Result<PathBuf> {
 }
 
 fn relocated() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(unit_test_home());
+    }
     absolute_env("FILEPNT_HOME")
+}
+
+/// In unit tests every per-user folder, the operating system's included, is
+/// one of this test process's own, whatever the environment says: no unit
+/// test reads or changes the person's settings, allowances or data
+/// (CORE-003). Used only when `cfg!(test)`, so a release build never
+/// takes it.
+pub(crate) fn unit_test_home() -> PathBuf {
+    env::temp_dir().join(format!("filepnt-unit-{}", std::process::id()))
 }
 
 /// Per-user config folder, honouring `FILEPNT_HOME` and environment overrides.
@@ -160,6 +172,9 @@ fn lower_case(directory: &Path) {
 /// The config folder the operating system reports, ignoring every
 /// environment variable. Trust is honoured only from here.
 pub(crate) fn os_config_dir() -> Result<PathBuf> {
+    if cfg!(test) {
+        return Ok(unit_test_home().join("os").join("config").join(NAME));
+    }
     #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {
         return Ok(home.join("config").join(NAME));
@@ -183,6 +198,9 @@ pub(crate) fn os_config_dir() -> Result<PathBuf> {
 /// The data folder the operating system reports, ignoring every
 /// environment variable.
 pub(crate) fn os_data_dir() -> Result<PathBuf> {
+    if cfg!(test) {
+        return Ok(unit_test_home().join("os").join("data").join(NAME));
+    }
     #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {
         return Ok(home.join("data").join(NAME));
