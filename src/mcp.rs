@@ -921,9 +921,13 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         withhold_annotation_actors(&mut result);
     }
     crate::paging::check_page(name, had_cursor, &result)?;
-    // A private item stays id and status only (convention 13.11).
+    // A private item stays id and status only (convention 13.11). Without
+    // content, a write that touched a private file carries no `changed`
+    // either: whether it recorded events would tell a caller whether the
+    // stored value matched (IFACE-028).
     if write
         && result["status"] != "private"
+        && (p.content || !inventory.touches_private(&result)?)
         && let Some(object) = result.as_object_mut()
     {
         object.insert("changed".into(), inventory.changed()?);

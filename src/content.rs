@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use regex::Regex;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -611,6 +611,31 @@ impl Inventory {
             "next_after": (next < total).then_some(next), "annotation":annotation,
             "image":image_sample}),
         )
+    }
+
+    /// Whether a write's answer concerns a file in a private folder: its own
+    /// `file_id`, or any of its items'.
+    pub(crate) fn touches_private(&self, result: &Value) -> Result<bool> {
+        let items = result["items"].as_array().into_iter().flatten();
+        for id in std::iter::once(&result["file_id"])
+            .chain(items.map(|item| &item["file_id"]))
+            .filter_map(Value::as_i64)
+        {
+            let path: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT path FROM files WHERE root=?1 AND id=?2",
+                    params![self.root_key, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(path) = path
+                && self.is_private_path(Path::new(&path))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn is_private_path(&self, path: &Path) -> Result<bool> {

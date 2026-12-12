@@ -1466,6 +1466,53 @@ fn a_private_item_gives_only_its_id_and_status() {
 }
 
 #[test]
+fn without_content_a_private_write_answers_alike_whether_or_not_it_changed_anything() {
+    let model = recording_model("127.0.0.1", "fake", None).unwrap();
+    let fixture = private_fixture(&model, "");
+    fs::write(fixture.path("diary/day.txt"), "a private day").unwrap();
+    fs::write(fixture.path("diary/night.txt"), "a private night").unwrap();
+    fixture.run_args(&["index", "--recursive"]);
+    let day = id_of(&fixture, "diary/day.txt");
+    let night = id_of(&fixture, "diary/night.txt");
+    // The person makes the folder's store by annotating another file.
+    fixture.run_args(&["file", "summarize", &night.to_string(), "--model", "fake"]);
+    let db = inventory_db(&fixture);
+    let events = || count(&db, "SELECT COUNT(*) FROM events");
+    // An agent without content summarizes `day` twice: the first stores a
+    // new summary, the second one equal to what is stored. Whatever each
+    // recorded, the two answers must not tell them apart.
+    let call = || {
+        vec![(
+            "summarize_file",
+            json!({"file_id":day,"model":"fake","skip_indexing":true}),
+        )]
+    };
+    let start = events();
+    let first = mcp_session(&fixture, &[], &["--allow-annotate"], &call());
+    let middle = events();
+    let second = mcp_session(&fixture, &[], &["--allow-annotate"], &call());
+    let end = events();
+    assert!(middle > start && end > middle, "both calls are writes");
+    assert_eq!(
+        first[0]["result"].to_string(),
+        second[0]["result"].to_string(),
+        "a private write's answer told whether it changed anything"
+    );
+    assert_eq!(
+        decoded(&first[0]),
+        json!({"status":"recorded","file_id":day})
+    );
+    // With content the write report stays.
+    let with = mcp_session(
+        &fixture,
+        &[],
+        &["--allow-annotate", "--allow-content"],
+        &call(),
+    );
+    assert!(decoded(&with[0])["changed"].is_object(), "{}", with[0]);
+}
+
+#[test]
 fn mcp_read_file_pages_by_offset_and_continues_with_its_cursor() {
     let fixture = Fixture::new();
     fs::write(fixture.path("a.txt"), "hello world").unwrap();
