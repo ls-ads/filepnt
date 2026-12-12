@@ -788,6 +788,8 @@ impl Inventory {
                     WHERE root=?1 AND happened >= datetime('now', printf('-%d days', ?2))
                 UNION ALL SELECT min(last_run) FROM jobs WHERE root=?1
                 UNION ALL SELECT min(scan) FROM plans WHERE root=?1 AND status <> 'applied'
+                -- A folder's latest completed scan is never pruned (D-022).
+                UNION ALL SELECT max(run) FROM events WHERE root=?1 AND kind='scan_completed'
                 UNION ALL SELECT max(id) + 1 FROM events WHERE root=?1
             )",
             params![self.root_key, keep_days],

@@ -1502,12 +1502,29 @@ fn extracts_are_cached_by_revision_and_ledger_can_be_pruned() {
         .unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
+    // A second, newer scan; then everything is aged past the cutoff.
+    fs::write(fixture.path("b.txt"), "later").unwrap();
+    let latest = fixture.run("index")["run_id"].as_i64().unwrap();
+    db.execute("UPDATE events SET happened='2000-01-01 00:00:00'", [])
+        .unwrap();
     let pruned = fixture.run_args(&["prune", "--keep-days", "30", "--yes"]);
     assert!(pruned["deleted"].as_u64().unwrap() > 0, "{pruned}");
-    assert_eq!(fixture.run("event list")["items"], json!([]));
+    // The latest snapshot is kept whatever its age (D-022): its run and its events.
+    let kept = fixture.run("event list")["items"].clone();
+    assert!(!kept.as_array().unwrap().is_empty());
+    assert!(
+        kept.as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["run_id"].as_i64().unwrap() >= latest),
+        "{kept}"
+    );
+    assert_eq!(fixture.run("status")["last_scan"]["run_id"], latest);
+    let again = fixture.run_args(&["prune", "--keep-days", "30", "--yes"]);
+    assert_eq!(again["deleted"], 0, "{again}");
     assert_eq!(
         fixture.run("file list")["items"].as_array().unwrap().len(),
-        2
+        3
     );
 }
 
