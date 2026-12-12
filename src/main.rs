@@ -183,6 +183,10 @@ enum Command {
         /// Include subfolders in the snapshot.
         #[arg(long)]
         recursive: bool,
+        /// Where a file's size and times are unchanged, compare a quick hash
+        /// of its start and end to see content changed in place.
+        #[arg(long)]
+        quick_hash: bool,
     },
     #[command(hide = true)]
     RunIndex {
@@ -512,6 +516,9 @@ enum JobAction {
         target: Target,
         #[arg(long)]
         minutes: u32,
+        /// Each run compares a quick hash where size and times are unchanged.
+        #[arg(long)]
+        quick_hash: bool,
     },
     /// List scheduled scans and their most recent run.
     List {
@@ -529,6 +536,9 @@ enum JobAction {
         #[command(flatten)]
         target: Target,
         job_id: String,
+        /// Compare a quick hash where size and times are unchanged.
+        #[arg(long)]
+        quick_hash: bool,
     },
 }
 
@@ -1281,7 +1291,14 @@ fn run() -> Result<()> {
         Command::Folder {
             action: FolderAction::Public { .. },
         } => annotations::make_public(&inventory)?,
-        Command::Index { recursive, .. } => inventory.scan_with_scope(&actor, recursive)?,
+        Command::Index {
+            recursive,
+            quick_hash,
+            ..
+        } => {
+            inventory.quick_hash = quick_hash;
+            inventory.scan_with_scope(&actor, recursive)?
+        }
         Command::RunIndex { run_id, .. } => inventory.run_index(run_id)?,
         Command::RunStatus { run_id, .. } => inventory.run_status(run_id)?,
         Command::Files {
@@ -1397,10 +1414,22 @@ fn run() -> Result<()> {
             ..
         } => standardize::run(&inventory, &model, budget_tokens, &actor)?,
         Command::Job { action } => match action {
-            JobAction::Add { minutes, .. } => inventory.install(minutes, &actor)?,
+            JobAction::Add {
+                minutes,
+                quick_hash,
+                ..
+            } => {
+                inventory.quick_hash = quick_hash;
+                inventory.install(minutes, &actor)?
+            }
             JobAction::List { .. } => inventory.jobs()?,
             JobAction::Remove { job_id, .. } => inventory.uninstall(&job_id, &actor)?,
-            JobAction::Run { job_id, .. } => inventory.run_job(&job_id)?,
+            JobAction::Run {
+                job_id, quick_hash, ..
+            } => {
+                inventory.quick_hash = quick_hash;
+                inventory.run_job(&job_id)?
+            }
         },
         Command::RunJob { job_id } => inventory.run_job(&job_id)?,
         Command::View { .. } => return tui::run(&inventory),

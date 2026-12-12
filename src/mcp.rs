@@ -502,7 +502,8 @@ pub(crate) fn tools() -> Value {
         tool(
             "index",
             "Snapshot metadata for the configured root's top level, or its subfolders too with recursive.",
-            json!({"recursive":{"type":"boolean","default":false,"description":"Include subfolders in the snapshot."}}),
+            json!({"recursive":{"type":"boolean","default":false,"description":"Include subfolders in the snapshot."},
+                "quick_hash":{"type":"boolean","default":false}}),
             &[],
         ),
         tool(
@@ -694,7 +695,8 @@ pub(crate) fn tools() -> Value {
     tools.push(tool(
         "add_job",
         "Schedule metadata-only scans. Needs --allow-schedule.",
-        json!({"minutes":limits::schema(1, limits::MINUTES)}),
+        json!({"minutes":limits::schema(1, limits::MINUTES),
+            "quick_hash":{"type":"boolean","default":false}}),
         &["minutes"],
     ));
     tools.push(tool(
@@ -1066,7 +1068,10 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
     };
     let cursor = || Ok::<_, anyhow::Error>(integer("after", 0, 0, i64::MAX as u64)? as i64);
     match Some(name) {
-        Some("index") => inventory.scan_with_scope(&actor(), boolean("recursive")?),
+        Some("index") => {
+            inventory.quick_hash = boolean("quick_hash")?;
+            inventory.scan_with_scope(&actor(), boolean("recursive")?)
+        }
         Some("start_index") => inventory.start_index(&actor(), boolean("recursive")?),
         Some("status") => inventory.status(),
         Some("check") => inventory.check(),
@@ -1180,6 +1185,7 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
         ),
         Some("apply_plan") => inventory.apply(id("plan_id")?, &actor()),
         Some("add_job") => {
+            inventory.quick_hash = boolean("quick_hash")?;
             inventory.install(integer("minutes", 0, 0, u32::MAX.into())? as u32, &actor())
         }
         Some("remove_job") => inventory.uninstall(string("job_id")?, &actor()),

@@ -27,6 +27,9 @@ pub struct Inventory {
     pub(crate) agent: bool,
     /// Why an agent's server may not use this inventory, if it may not.
     pub(crate) refusal: Option<&'static str>,
+    /// Whether a scan compares a quick hash of each file whose size and
+    /// times are unchanged, to see content that changed in place (JOB-002).
+    pub(crate) quick_hash: bool,
 }
 
 /// Open a database only to read its schema: immutable, so SQLite writes no
@@ -277,6 +280,7 @@ impl Inventory {
             adapters: crate::content::Adapters::default(),
             agent: false,
             refusal,
+            quick_hash: false,
         })
     }
 
@@ -631,7 +635,32 @@ impl Inventory {
                             crate::content::format_metadata(&self.root, relative, false)
                         })
                 };
-                let attributes = json!({
+                // A quick hash, never of a sensitive or private file, so the
+                // inventory holds nothing derived from what an agent may not
+                // read. Without the option, an unchanged file keeps its last.
+                let quick_hash = if sensitive.is_some() || privacy.file_root(path)?.is_some() {
+                    Value::Null
+                } else if self.quick_hash {
+                    json!(crate::fs_scope::quick_hash(
+                        &self.root,
+                        relative,
+                        metadata.len()
+                    )?)
+                } else {
+                    previous
+                        .query_row(params![self.root_key, key], |r| r.get::<_, String>(0))
+                        .optional()?
+                        .as_deref()
+                        .map(serde_json::from_str::<Value>)
+                        .transpose()?
+                        .filter(|p| {
+                            p["bytes"] == metadata.len()
+                                && p["modified_ns"] == json!(modified)
+                                && p["created_ns"] == json!(created)
+                        })
+                        .map_or(Value::Null, |p| p["quick_hash"].clone())
+                };
+                let mut attributes = json!({
                     "bytes": metadata.len(),
                     "modified_ns": modified,
                     "modified_date": modified_date,
@@ -644,6 +673,9 @@ impl Inventory {
                     "format": format,
                     "platform":platform,
                 });
+                if !quick_hash.is_null() {
+                    attributes["quick_hash"] = quick_hash;
+                }
                 insert.execute(params![
                     key,
                     relative.to_string_lossy(),
@@ -699,12 +731,17 @@ impl Inventory {
              SELECT ?1, ?2, ?3, CASE WHEN f.id IS NULL THEN 'added' ELSE 'modified' END,
                     p.path, p.native_path, f.metadata, p.metadata
              FROM pending p LEFT JOIN files f ON f.root = ?1 AND f.native_path = p.native_path
-             WHERE f.id IS NULL OR (f.metadata <> p.metadata
+             WHERE f.id IS NULL OR (
+                 -- A quick hash changes the file only when both scans took one:
+                 -- the first records a baseline (JOB-002).
+                 (json_remove(f.metadata,'$.quick_hash') <> json_remove(p.metadata,'$.quick_hash')
+                     OR json_extract(f.metadata,'$.quick_hash')
+                         <> json_extract(p.metadata,'$.quick_hash'))
                  -- Flagging a file found sensitive while reading is no change of
                  -- its own: a marked file has no such event either (8.2a).
-                 AND NOT (json_extract(p.metadata,'$.sensitivity_reason')='detected_content'
-                     AND json_remove(f.metadata,'$.sensitive','$.sensitivity_reason','$.format')
-                       = json_remove(p.metadata,'$.sensitive','$.sensitivity_reason','$.format')))",
+                 AND NOT (json_extract(p.metadata,'$.sensitivity_reason') IS 'detected_content'
+                     AND json_remove(f.metadata,'$.sensitive','$.sensitivity_reason','$.format','$.quick_hash')
+                       = json_remove(p.metadata,'$.sensitive','$.sensitivity_reason','$.format','$.quick_hash')))",
             params![self.root_key, run, actor],
         )?;
         tx.execute(
@@ -754,6 +791,10 @@ impl Inventory {
         while let Some(row) = rows.next()? {
             let path: String = row.get(1)?;
             let mut metadata = serde_json::from_str::<Value>(&row.get::<_, String>(2)?)?;
+            // The quick hash is the scan's own; no answer carries it.
+            if let Some(fields) = metadata.as_object_mut() {
+                fields.remove("quick_hash");
+            }
             let private = privacy.file_root(&self.root.join(&path))?.is_some();
             if private && let Some(metadata) = metadata.as_object_mut() {
                 metadata.remove("format");
@@ -1031,8 +1072,11 @@ impl Inventory {
                     .as_deref()
                     .map(serde_json::from_str::<Value>)
                     .transpose()?;
-                if private && let Some(value) = value.as_mut().and_then(Value::as_object_mut) {
-                    value.remove("format");
+                if let Some(value) = value.as_mut().and_then(Value::as_object_mut) {
+                    value.remove("quick_hash");
+                    if private {
+                        value.remove("format");
+                    }
                 }
                 Ok(value)
             };

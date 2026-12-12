@@ -21,5 +21,6 @@
 - Without `--allow-content`, a write that touches a file in a private folder answers with the file's id and status only, with no `changed` report.
 - An annotation from a registered model records the model the endpoint reported, not the configured name.
 - The viewer's actor column fits the longest actor shown.
+- `index` and `job add` take `--quick-hash` (`quick_hash` over MCP): where a file's size and times are unchanged, a scan compares a hash of its first and last 64 KiB, so content rewritten in place shows as modified. Off by default.
 - The viewer shows when an annotation is stale, and its history.
 - `SECURITY.md` states the known limits.

@@ -33,7 +33,10 @@ impl Inventory {
             .root
             .to_str()
             .context("scheduler requires a UTF-8 root path")?;
-        let args = ["--db", db, "--root", root, "job", "run", &id];
+        let mut args = vec!["--db", db, "--root", root, "job", "run", &id];
+        if self.quick_hash {
+            args.push("--quick-hash");
+        }
         if [executable, db, root]
             .iter()
             .any(|value| value.chars().any(char::is_control))
@@ -55,7 +58,10 @@ impl Inventory {
         self.db
             .execute("UPDATE jobs SET status='installed' WHERE id=?1", [&id])?;
         self.job_event(actor, "job_installed", &id, json!({"minutes":minutes}))?;
-        Ok(json!({"job_id":id,"minutes":minutes,"status":"installed","mode":"observe"}))
+        Ok(
+            json!({"job_id":id,"minutes":minutes,"status":"installed","mode":"observe",
+            "quick_hash":self.quick_hash}),
+        )
     }
 
     pub fn jobs(&self) -> Result<Value> {

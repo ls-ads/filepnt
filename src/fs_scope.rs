@@ -75,6 +75,25 @@ pub fn quick_revision(root: &Path, path: &Path) -> Result<String> {
     identity(&open(root, path)?.metadata()?)
 }
 
+/// A quick hash of a file `len` bytes long: BLAKE3 of its length, its first
+/// 64 KiB and its last 64 KiB, so a change in place at either end shows
+/// without reading the whole file (JOB-002).
+pub fn quick_hash(root: &Path, path: &Path, len: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PART: u64 = 64 * 1024;
+    let mut file = open(root, path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&len.to_le_bytes());
+    std::io::copy(&mut (&mut file).take(PART), &mut hash)?;
+    if len > 2 * PART {
+        file.seek(SeekFrom::Start(len - PART))?;
+        std::io::copy(&mut (&mut file).take(PART), &mut hash)?;
+    } else if len > PART {
+        std::io::copy(&mut file, &mut hash)?;
+    }
+    Ok(hash.finalize().to_hex()[..32].to_owned())
+}
+
 /// Content revision: quick revision plus a BLAKE3 digest of the bytes.
 pub fn revision(root: &Path, path: &Path) -> Result<String> {
     let file = open(root, path)?;

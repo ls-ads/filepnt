@@ -796,3 +796,67 @@ fn an_interrupted_move_that_never_happened_is_made_ready_again() {
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0]["actor"], "cli:terminal");
 }
+
+/// The `modified` events for `path` in the ledger.
+fn modified_events(fixture: &Fixture, path: &str) -> usize {
+    events(fixture)
+        .iter()
+        .filter(|event| event["kind"] == "modified" && event["path"] == path)
+        .count()
+}
+
+#[test]
+fn quick_hashes_see_content_changed_in_place_with_size_and_time_kept() {
+    let fixture = Fixture::new();
+    let file = fixture.path("notes.txt");
+    fs::write(&file, "alpha beta").unwrap();
+    let time = noon(20_000);
+    set_modified(&file, time);
+    // The first scan with the option records a baseline, not a change.
+    fixture.run_args(&["index", "--quick-hash"]);
+    fixture.run_args(&["index", "--quick-hash"]);
+    assert_eq!(modified_events(&fixture, "notes.txt"), 0);
+    // New bytes, the same size, the modification time put back.
+    let rewrite = |text: &str| {
+        fs::write(&file, text).unwrap();
+        set_modified(&file, time);
+    };
+    rewrite("gamma delt");
+    // Off by default: metadata alone sees no change, and keeps the baseline.
+    fixture.run("index");
+    assert_eq!(modified_events(&fixture, "notes.txt"), 0);
+    // With the option the change shows, on both faces.
+    fixture.run_args(&["index", "--quick-hash"]);
+    assert_eq!(modified_events(&fixture, "notes.txt"), 1);
+    rewrite("alpha beta");
+    let response = fixture.mcp("index", json!({"quick_hash":true}));
+    assert!(response["files"].is_number(), "{response}");
+    assert_eq!(modified_events(&fixture, "notes.txt"), 2);
+    // No answer carries the hash.
+    let listed = fixture.run_args(&["file", "list", "--fields", "metadata"]);
+    assert!(!listed.to_string().contains("quick_hash"), "{listed}");
+    let ledger = fixture.run_args(&["event", "list", "--limit", "100"]);
+    assert!(!ledger.to_string().contains("quick_hash"), "{ledger}");
+
+    // A job added with the option runs with it.
+    let added = fixture.run_args(&["job", "add", "--minutes", "15", "--quick-hash"]);
+    assert_eq!(added["quick_hash"], true, "{added}");
+    let job = added["job_id"].as_str().unwrap().to_owned();
+    let registered: Value =
+        serde_json::from_slice(&fs::read(fixture.scheduler_dir().join(&job)).unwrap()).unwrap();
+    let command: Vec<&str> = registered["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        command[command.len() - 4..],
+        ["job", "run", job.as_str(), "--quick-hash"]
+    );
+    fixture.run_args(&["job", "run", &job, "--quick-hash"]);
+    rewrite("gamma delt");
+    let run = fixture.run_args(&["job", "run", &job, "--quick-hash"]);
+    assert_eq!(run["changes"]["job_modified"], 1, "{run}");
+    assert_eq!(modified_events(&fixture, "notes.txt"), 3);
+}
