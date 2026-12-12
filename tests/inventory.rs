@@ -3990,6 +3990,20 @@ fn a_label_mapped_before_the_person_wrote_the_tag_is_not_theirs() {
     assert!(submitted.status.success(), "{submitted:?}");
     let listed = fixture.mcp("list_files", json!({}));
     assert!(listed.to_string().contains("Shore"), "{listed}");
+    // An agent's run never takes up a tag the person's run labelled: it has
+    // nothing to map, and a mapping naming that tag is refused.
+    let again = fixture.mcp("standardize_tags", json!({"model":"caller"}));
+    assert_eq!(again["status"], "current", "{again}");
+    let refused = fixture.mcp_response(
+        &["--allow-content"],
+        "submit_task",
+        json!({"task":"standardize_tags","revision":prepared["revision"],"model":"m",
+            "result":{"mapping":{"beach":"Sand"}}}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let listed = fixture.mcp("list_files", json!({}));
+    assert!(listed.to_string().contains("Shore"), "{listed}");
+    assert!(!listed.to_string().contains("Sand"), "{listed}");
 }
 
 #[test]
