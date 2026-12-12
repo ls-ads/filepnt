@@ -58,14 +58,17 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
     let output = filepnt().args(["mcp", "--allow-content"]).output().unwrap();
     assert!(!output.status.success(), "{output:?}");
     let message = String::from_utf8_lossy(&output.stderr);
-    // The real lookup ignores the decoys. On Windows the sandbox's own
-    // profile folder is not one the operating system knows, so the lookup
-    // fails and no allowance is honoured at all.
-    assert!(
-        message.contains("never read for allowances")
-            || (cfg!(windows) && message.contains("no allowance is honoured")),
-        "{message}"
-    );
+    // The real lookup ignores the decoys. On Windows the operating system
+    // gives the per-user folder only for the user's real profile, and the
+    // sandbox's profile folder is not it: there the lookup itself refuses,
+    // so no allowance is honoured at all. Elsewhere it finds the real folder,
+    // which is not the decoys'.
+    let expected = if cfg!(windows) {
+        "cannot ask the operating system for the per-user config folder, so no allowance is honoured"
+    } else {
+        "never read for allowances"
+    };
+    assert!(message.contains(expected), "{message}");
     let _ = fs::remove_dir_all(&dir);
 }
 

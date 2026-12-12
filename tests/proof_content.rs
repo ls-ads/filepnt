@@ -48,22 +48,28 @@ fn empty_path(fixture: &Fixture) -> OsString {
     dir.into_os_string()
 }
 
-fn output_with(fixture: &Fixture, env: &[(&str, &OsString)], args: &[&str]) -> Output {
-    for (name, value) in env {
-        // A PATH a test gives holds only stand-ins inside the fixture.
-        if *name == "PATH" {
-            assert!(Path::new(value).starts_with(&fixture.0), "{value:?}");
-        }
-    }
+/// filepnt with only `on_path` on PATH, a folder of stand-ins in the fixture.
+fn output_with(
+    fixture: &Fixture,
+    on_path: &OsString,
+    env: &[(&str, &OsString)],
+    args: &[&str],
+) -> Output {
     let mut command = fixture.command();
+    set_path(&mut command, &fixture.0, &[Path::new(on_path)]);
     for (name, value) in env {
         command.env(name, value);
     }
     command.args(args).output().unwrap()
 }
 
-fn run_with(fixture: &Fixture, env: &[(&str, &OsString)], args: &[&str]) -> Value {
-    let output = output_with(fixture, env, args);
+fn run_with(
+    fixture: &Fixture,
+    on_path: &OsString,
+    env: &[(&str, &OsString)],
+    args: &[&str],
+) -> Value {
+    let output = output_with(fixture, on_path, env, args);
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -505,7 +511,8 @@ fn office_documents_archives_pdfs_and_images_read_as_text() {
     let text = |path: &str| {
         let read = run_with(
             &fixture,
-            &[("PATH", &empty_path(&fixture))],
+            &empty_path(&fixture),
+            &[],
             &["file", "read", &id_of(&fixture, path).to_string()],
         );
         assert_eq!(read["status"], "ok", "{path}: {read}");
@@ -535,11 +542,7 @@ fn unreadable_files_get_a_structured_fallback() {
     let path = empty_path(&fixture);
     let read = |name: &str| {
         let id = id_of(&fixture, name);
-        let read = run_with(
-            &fixture,
-            &[("PATH", &path)],
-            &["file", "read", &id.to_string()],
-        );
+        let read = run_with(&fixture, &path, &[], &["file", "read", &id.to_string()]);
         assert_eq!(read["file_id"], id);
         assert!(read.get("text").is_none(), "{read}");
         read
@@ -761,7 +764,7 @@ fn converters_configured_outside_the_os_config_folder_never_read_private_files()
     let with_adapters = |args: &[&str]| {
         let mut all = vec!["--adapters", adapters.to_str().unwrap()];
         all.extend_from_slice(args);
-        run_with(&fixture, &[("PATH", &path)], &all)
+        run_with(&fixture, &path, &[], &all)
     };
     // A converter given with --adapters reads public files ...
     let public = with_adapters(&["file", "read", &id_of(&fixture, "open.pdf").to_string()]);
@@ -802,7 +805,8 @@ fn converters_configured_outside_the_os_config_folder_never_read_private_files()
     let relocated = relocated.into_os_string();
     let output = output_with(
         &fixture,
-        &[("PATH", &path), ("FILEPNT_HOME", &relocated)],
+        &path,
+        &[("FILEPNT_HOME", &relocated)],
         &[
             "file",
             "summarize",
@@ -837,7 +841,8 @@ fn private_pdfs_and_images_need_a_registered_converter_not_one_on_path() {
     // The converters on PATH work: a public PDF is read with one.
     let public = run_with(
         &fixture,
-        &[("PATH", &path)],
+        &path,
+        &[],
         &["file", "read", &id_of(&fixture, "open.pdf").to_string()],
     );
     assert!(
@@ -848,7 +853,8 @@ fn private_pdfs_and_images_need_a_registered_converter_not_one_on_path() {
         let id = id_of(fixture, name);
         let result = run_with(
             fixture,
-            &[("PATH", &path)],
+            &path,
+            &[],
             &[
                 "file",
                 "summarize",
@@ -1067,6 +1073,7 @@ fn an_ipv6_loopback_endpoint_gets_the_key_read_when_called() {
     let summarize = |env: &[(&str, &OsString)]| {
         let result = run_with(
             &fixture,
+            &empty_path(&fixture),
             env,
             &[
                 "file",

@@ -195,8 +195,45 @@ impl Fixture {
 }
 
 /// filepnt with JSON output, which these tests parse.
-/// The filepnt binary under test, for tests that pass its path as a value.
-pub const BINARY: &str = env!("CARGO_BIN_EXE_filepnt");
+/// The filepnt binary under test: only this helper starts it.
+const BINARY: &str = env!("CARGO_BIN_EXE_filepnt");
+
+/// The binary's path, for a test that passes it as a value, never to run.
+pub fn binary_path() -> &'static Path {
+    Path::new(BINARY)
+}
+
+/// Put `entries` on the command's PATH in place of the sandbox's own: each
+/// is a folder inside `sandbox`, or relative with no `..`, so no test can
+/// reach a program of the person's (CORE-003).
+pub fn set_path(command: &mut Command, sandbox: &Path, entries: &[&Path]) {
+    for entry in entries {
+        if entry.is_absolute() {
+            assert!(
+                entry.starts_with(sandbox),
+                "{entry:?} is outside the sandbox"
+            );
+        } else {
+            assert!(
+                !entry
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir)),
+                "{entry:?} leaves the sandbox"
+            );
+        }
+    }
+    command.env("PATH", std::env::join_paths(entries).unwrap());
+}
+
+/// Make `editor`, a stand-in inside `sandbox` named by its absolute path,
+/// the editor `config edit` opens.
+pub fn set_editor(command: &mut Command, sandbox: &Path, editor: &Path) {
+    assert!(
+        editor.is_absolute() && editor.starts_with(sandbox),
+        "{editor:?} is not a stand-in in the sandbox"
+    );
+    command.env("VISUAL", editor).env("EDITOR", editor);
+}
 
 /// Variables a Windows process needs to run at all; they name the system
 /// folder and temporary folders, never a program or a setting of the person.
@@ -250,6 +287,10 @@ pub fn filepnt_in(sandbox: &Path) -> Command {
         .env("XDG_DATA_HOME", user.join("data"))
         .env("XDG_STATE_HOME", user.join("state"))
         .env("XDG_CACHE_HOME", user.join("cache"))
+        // An editor that is not there, by absolute path: `config edit` never
+        // falls back to one the system finds (notepad on Windows).
+        .env("VISUAL", stand_ins(sandbox).join("no-editor"))
+        .env("EDITOR", stand_ins(sandbox).join("no-editor"))
         // In a build with the seam, the operating system's config folder is
         // the sandbox's too; a build without it looks the folder up itself.
         .env("FILEPNT_TEST_OS_HOME", sandbox.join("os"));

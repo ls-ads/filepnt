@@ -664,7 +664,7 @@ fn protected_model_calls_require_a_registered_private_profile() {
 
     let converter = command()
         .args(["config", "set", "pdftotext", "--path"])
-        .arg(BINARY)
+        .arg(binary_path())
         .output()
         .unwrap();
     assert!(!converter.status.success());

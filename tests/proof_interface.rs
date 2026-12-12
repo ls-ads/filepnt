@@ -262,10 +262,8 @@ fn config_edit_asks_the_typed_name_for_a_new_grant() {
     let script = editor(&fixture.0, &edited);
     let edit = || {
         let mut command = fixture.command();
-        command
-            .env("VISUAL", &script)
-            .env_remove("EDITOR")
-            .args(["config", "edit"]);
+        set_editor(&mut command, &fixture.0, &script);
+        command.args(["config", "edit"]);
         command
     };
 
@@ -933,16 +931,18 @@ fn install_run_finds_the_host_only_in_absolute_path_folders() {
             fs::copy(&from, project.join(name)).unwrap();
         }
     }
-    let relative = std::env::join_paths([
-        Path::new("."),
-        Path::new("stand-ins"),
-        stand_ins(&fixture.0).as_path(),
-    ])
-    .unwrap();
     let mut command = fixture.command();
+    set_path(
+        &mut command,
+        &fixture.0,
+        &[
+            Path::new("."),
+            Path::new("stand-ins"),
+            stand_ins(&fixture.0).as_path(),
+        ],
+    );
     command
         .current_dir(&project)
-        .env("PATH", &relative)
         .args(["install", "mcp-claude-code"])
         .arg(&served)
         .arg("--run");

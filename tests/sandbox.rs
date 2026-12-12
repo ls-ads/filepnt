@@ -8,6 +8,10 @@ use std::{collections::BTreeSet, ffi::OsStr, fs, path::Path};
 
 use common::*;
 
+/// Names the guard below forbids in a test, spelled so this file passes it.
+const PATH: &str = concat!("PA", "TH");
+const OPENERS: [&str; 2] = [concat!("VIS", "UAL"), concat!("EDI", "TOR")];
+
 const EXTENSIONS: &[&str] = &["", ".exe", ".cmd", ".bat", ".com", ".ps1"];
 
 #[test]
@@ -24,7 +28,7 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
         .map(|(name, _)| name.to_string_lossy().into_owned())
         .collect();
     let ours = [
-        "PATH",
+        PATH,
         "HOME",
         "USERPROFILE",
         "APPDATA",
@@ -34,6 +38,8 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
         "FILEPNT_TEST_OS_HOME",
+        OPENERS[0],
+        OPENERS[1],
     ];
     for name in &names {
         assert!(
@@ -47,11 +53,11 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
             .map(|(_, value)| *value)
             .unwrap_or_else(|| panic!("{wanted} is not set"))
     };
-    for name in ours.iter().filter(|name| **name != "PATH") {
+    for name in ours.iter().filter(|name| **name != PATH) {
         assert!(Path::new(value(name)).starts_with(&sandbox), "{name}");
     }
     // PATH holds only the sandbox's stand-ins, and no host is among them.
-    let path = value("PATH");
+    let path = value(PATH);
     for folder in std::env::split_paths(path) {
         assert!(folder.starts_with(&sandbox), "{folder:?} is on PATH");
         for program in HOST_PROGRAMS {
@@ -67,32 +73,29 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
 #[test]
 fn every_test_starts_filepnt_through_the_sandbox() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let mut files = vec![];
+    // Outside the shared helper no test starts a program, names the binary,
+    // sets PATH or an editor, or clears the environment: those go through
+    // the helper, which keeps them inside the sandbox.
+    let forbidden = [
+        concat!("Command", "::new"),
+        concat!("CARGO_BIN_", "EXE_filepnt"),
+        concat!("BINA", "RY"),
+        concat!("\"PA", "TH\""),
+        concat!("VIS", "UAL"),
+        concat!("EDI", "TOR"),
+        concat!("env_", "clear"),
+    ];
+    let mut checked = 0;
     for entry in fs::read_dir(&tests).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension() == Some(OsStr::new("rs")) {
-            files.push(path);
+        if path.extension() != Some(OsStr::new("rs")) {
+            continue;
         }
-    }
-    files.push(tests.join("common").join("mod.rs"));
-    let binary = concat!("CARGO_BIN_", "EXE_filepnt");
-    let forbidden = [
-        concat!("Command::new(", "BINARY)"),
-        concat!("env_remove(", "\"PATH\")"),
-    ];
-    for file in files {
-        let text = fs::read_to_string(&file).unwrap();
-        let shared = file.ends_with(Path::new("common").join("mod.rs"));
-        // Only the shared helper names the binary, and it sandboxes it.
-        if !shared {
-            assert!(!text.contains(binary), "{file:?} starts filepnt itself");
-        }
+        let text = fs::read_to_string(&path).unwrap();
         for pattern in forbidden {
-            assert_eq!(
-                text.matches(pattern).count(),
-                usize::from(shared && pattern.starts_with("Command")),
-                "{file:?}: {pattern}"
-            );
+            assert!(!text.contains(pattern), "{path:?} uses {pattern}");
         }
+        checked += 1;
     }
+    assert!(checked >= 6, "only {checked} test files read");
 }
