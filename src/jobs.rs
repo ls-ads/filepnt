@@ -45,7 +45,7 @@ impl Inventory {
             ON CONFLICT(id) DO UPDATE SET cadence=excluded.cadence,status='registering'",
             params![id, self.root_key, minutes],
         )?;
-        if let Err(err) = register(&id, executable, &args, minutes) {
+        if let Err(err) = schedule(&id, executable, &args, minutes) {
             self.db.execute(
                 "UPDATE jobs SET status='registration_failed' WHERE id=?1",
                 [&id],
@@ -78,7 +78,7 @@ impl Inventory {
             |r| r.get(0),
         )?;
         if present {
-            unregister(id)?;
+            unschedule(id)?;
             let tx = self.db.unchecked_transaction()?;
             tx.execute(
                 "DELETE FROM jobs WHERE root=?1 AND id=?2",
@@ -199,6 +199,41 @@ impl Inventory {
         )?;
         Ok(())
     }
+}
+
+/// Test seam: with FILEPNT_TEST_SCHEDULER naming an absolute folder, a job
+/// is registered as a file there holding its command line, so the tests can
+/// add and remove jobs without leaving a task in this machine's scheduler.
+#[cfg(all(feature = "test-trust", debug_assertions))]
+fn test_scheduler() -> Option<std::path::PathBuf> {
+    std::env::var_os("FILEPNT_TEST_SCHEDULER")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn schedule(id: &str, executable: &str, args: &[&str], minutes: u32) -> Result<()> {
+    #[cfg(all(feature = "test-trust", debug_assertions))]
+    if let Some(folder) = test_scheduler() {
+        std::fs::create_dir_all(&folder)?;
+        let command = std::iter::once(executable).chain(args.iter().copied());
+        std::fs::write(
+            folder.join(id),
+            json!({"command":command.collect::<Vec<_>>(),"minutes":minutes}).to_string(),
+        )?;
+        return Ok(());
+    }
+    register(id, executable, args, minutes)
+}
+
+fn unschedule(id: &str) -> Result<()> {
+    #[cfg(all(feature = "test-trust", debug_assertions))]
+    if let Some(folder) = test_scheduler() {
+        return match std::fs::remove_file(folder.join(id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    unregister(id)
 }
 
 fn execute(command: &mut Command) -> Result<()> {
