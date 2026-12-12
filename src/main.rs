@@ -32,10 +32,20 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 
+/// `filepnt --version`: the version, the commit and its date.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("FILEPNT_COMMIT"),
+    " ",
+    env!("FILEPNT_COMMIT_DATE"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     about = "Inventory files and follow their history",
-    version,
+    version = VERSION,
     subcommand_required = true,
     after_help = "Run `filepnt DIRECTORY` or `filepnt view DIRECTORY` to open the viewer."
 )]
@@ -1714,11 +1724,7 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("{flag} parsed as a command"));
             assert_eq!(error.kind(), ErrorKind::DisplayVersion, "{flag}");
-            assert_eq!(
-                error.to_string(),
-                format!("filepnt {}\n", env!("CARGO_PKG_VERSION")),
-                "{flag}"
-            );
+            assert_eq!(error.to_string(), format!("filepnt {VERSION}\n"), "{flag}");
         }
     }
 

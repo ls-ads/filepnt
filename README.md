@@ -18,13 +18,15 @@ Part of datapnt, with [modelpnt](https://github.com/ls-ads/modelpnt), [specpnt](
 
 ## Install
 
-Build with stable Rust and a native C compiler for bundled SQLite:
+Download the archive for your system from the [v0.1.0-alpha release](https://github.com/ls-ads/filepnt/releases/tag/v0.1.0-alpha), check it against `SHA256SUMS.txt`, and put `filepnt` on your PATH. It is an alpha, rebuilt on every passing change, so expect breaking changes.
+
+Or build it with stable Rust and a native C compiler for bundled SQLite:
 
 ```sh
 cargo install --git https://github.com/ls-ads/filepnt --locked
 ```
 
-From a checkout: `cargo install --path . --locked`
+See [Install](docs/install.md) for the targets and checking a download.
 
 ## Quick start
 
@@ -77,6 +79,7 @@ filepnt keeps credential files out of extraction and refuses any extract that lo
 
 ## Documentation
 
+- [Install](docs/install.md): the alpha release and building from source
 - [Using filepnt](docs/usage.md): commands, output, search, the database and the viewer
 - [Organize and revert](docs/organize.md)
 - [Ignore rules and sensitive files](docs/ignore-and-sensitive.md)

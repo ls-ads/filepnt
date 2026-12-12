@@ -566,6 +566,9 @@ mod tests {
         assert_eq!(path.parent(), folders::config_dir().ok().as_deref());
         // In a unit test that folder is the test process's own, never the
         // person's (CORE-003).
-        assert!(path.starts_with(folders::unit_test_home()), "{path:?}");
+        assert!(
+            path.starts_with(folders::unit_test_home().unwrap()),
+            "{path:?}"
+        );
     }
 }

@@ -1,0 +1,214 @@
+name: release
+
+# The one release, the pre-release v0.1.0-alpha, rebuilt and overwritten
+# from main each time CI passes there, or by hand. A commit whose CI is red
+# or unfinished is never released, and pushing a tag releases nothing.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time; a newer passing commit waits and then overwrites.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: v0.1.0-alpha
+
+jobs:
+  commit:
+    name: choose the commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - id: pick
+        name: The commit CI passed on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = workflow_run ]; then
+            if [ "$RUN_CONCLUSION" != success ] || [ "$RUN_BRANCH" != main ] || [ "$RUN_EVENT" != push ]; then
+              echo "CI did not pass on a push to main; nothing is released"; exit 1
+            fi
+            sha="$RUN_SHA"
+          else
+            if [ "$REF" != refs/heads/main ]; then
+              echo "release by hand only from main"; exit 1
+            fi
+            sha="$DISPATCH_SHA"
+            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&status=success" --jq '.total_count')"
+            if [ "$passed" = 0 ]; then
+              echo "CI has not passed on $sha; nothing is released"; exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: commit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            binary: target/release/filepnt
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            binary: target/release/filepnt
+            ext: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            binary: target/release/filepnt
+            ext: tar.gz
+          - os: macos-15-intel
+            target: macos-x86_64
+            binary: target/release/filepnt
+            ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            binary: target/release/filepnt.exe
+            ext: zip
+            # Link the C runtime statically, so no redistributable is needed.
+            rustflags: -C target-feature=+crt-static
+          - os: windows-11-arm
+            target: windows-arm64
+            binary: target/release/filepnt.exe
+            ext: zip
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.commit.outputs.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+      # Built without the test-trust feature: no test seam is in it.
+      - name: Build release
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked
+      - name: The binary starts and names its commit
+        shell: bash
+        env:
+          SHA: ${{ needs.commit.outputs.sha }}
+        run: |
+          ./${{ matrix.binary }} --help > /dev/null
+          version="$(./${{ matrix.binary }} --version | tr -d '\r')"
+          echo "$version"
+          case "$version" in
+            "filepnt 0.1.0-alpha (${SHA:0:7} "*")") ;;
+            *) echo "expected filepnt 0.1.0-alpha (${SHA:0:7} DATE)"; exit 1 ;;
+          esac
+      - name: The binary has no test sandbox marker
+        # Test builds read FILEPNT_TEST_* in place of the person's folders and
+        # terminal, and unit tests use a filepnt-unit-PID folder; none of it
+        # may be in a binary people download.
+        shell: bash
+        run: |
+          for marker in FILEPNT_TEST_ filepnt-unit- test-trust; do
+            if grep -q -a "$marker" "./${{ matrix.binary }}"; then
+              echo "the release binary holds the test marker $marker"; exit 1
+            fi
+          done
+      - name: Package (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          name="filepnt-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "${{ matrix.binary }}" LICENSE README.md "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+      - name: Package (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $name = "filepnt-$env:TAG-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist\$name" | Out-Null
+          Copy-Item "${{ matrix.binary }}", "LICENSE", "README.md" "dist\$name\"
+          Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/filepnt-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish v0.1.0-alpha
+    needs: [commit, build]
+    # A target whose build or checks failed is left out and named in the
+    # notes; nothing is published if none built.
+    if: ${{ !cancelled() && needs.commit.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums and notes
+        env:
+          SHA: ${{ needs.commit.outputs.sha }}
+        run: |
+          cd dist
+          ls filepnt-* > /dev/null 2>&1 || { echo "no target built; nothing is released"; exit 1; }
+          sha256sum filepnt-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          date="$(date -u +%Y-%m-%d)"
+          missing=""
+          for target in linux-x86_64 linux-arm64 macos-arm64 macos-x86_64 windows-x86_64 windows-arm64; do
+            ls "filepnt-${TAG}-${target}".* > /dev/null 2>&1 || missing="$missing $target"
+          done
+          {
+            echo "filepnt ${TAG}, built from ${SHA:0:7} on ${date}."
+            echo
+            echo "Alpha: rebuilt on every passing change to main; expect breaking changes."
+            echo
+            echo "Check a download against SHA256SUMS.txt. Nothing is signed yet."
+            if [ -n "$missing" ]; then
+              echo
+              echo "Not built this time (its build or checks failed):${missing}."
+            fi
+          } > ../notes.md
+          cat ../notes.md
+      - name: Move the tag and replace the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.commit.outputs.sha }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$SHA" -F force=true > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" > /dev/null
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --prerelease \
+            --latest=false \
+            --title "filepnt $TAG" \
+            --notes-file notes.md

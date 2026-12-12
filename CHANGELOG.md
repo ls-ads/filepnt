@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Releases
+
+- filepnt is released as the single pre-release `v0.1.0-alpha`, rebuilt and overwritten from `main` each time CI passes there, for Linux, macOS and Windows on x86_64 and arm64, with `SHA256SUMS.txt`. `filepnt --version` prints `filepnt 0.1.0-alpha (SHORTSHA YYYY-MM-DD)`.
+
 ### Upgrading
 
 - Run `filepnt index` once in each folder you already have before an MCP client uses it. This version adds tables to the inventory. `filepnt mcp` does not upgrade an inventory itself: until the person indexes, it starts and answers every call with "filepnt cannot serve this folder yet; run `filepnt index` first". The upgrade records, for each set of fields kept for a file, the path of the file still on disk with that identity and that content, all in one step per store. A store whose upgrade did not finish stays refused to agents, and the next command at a terminal finishes it. Fields whose file the upgrade cannot find stay. They attach again only to a file the person's index can tell is theirs.

@@ -24,8 +24,8 @@ fn home() -> Result<PathBuf> {
 }
 
 fn relocated() -> Option<PathBuf> {
-    if cfg!(test) {
-        return Some(unit_test_home());
+    if let Some(home) = unit_test_home() {
+        return Some(home);
     }
     absolute_env("FILEPNT_HOME")
 }
@@ -33,10 +33,17 @@ fn relocated() -> Option<PathBuf> {
 /// In unit tests every per-user folder, the operating system's included, is
 /// one of this test process's own, whatever the environment says: no unit
 /// test reads or changes the person's settings, allowances or data
-/// (CORE-003). Used only when `cfg!(test)`, so a release build never
-/// takes it.
-pub(crate) fn unit_test_home() -> PathBuf {
-    env::temp_dir().join(format!("filepnt-unit-{}", std::process::id()))
+/// (CORE-003).
+#[cfg(test)]
+pub(crate) fn unit_test_home() -> Option<PathBuf> {
+    Some(env::temp_dir().join(format!("filepnt-unit-{}", std::process::id())))
+}
+
+/// Outside unit tests there is no such folder, and its name is not in the
+/// program at all.
+#[cfg(not(test))]
+pub(crate) fn unit_test_home() -> Option<PathBuf> {
+    None
 }
 
 /// Per-user config folder, honouring `FILEPNT_HOME` and environment overrides.
@@ -172,8 +179,8 @@ fn lower_case(directory: &Path) {
 /// The config folder the operating system reports, ignoring every
 /// environment variable. Trust is honoured only from here.
 pub(crate) fn os_config_dir() -> Result<PathBuf> {
-    if cfg!(test) {
-        return Ok(unit_test_home().join("os").join("config").join(NAME));
+    if let Some(home) = unit_test_home() {
+        return Ok(home.join("os").join("config").join(NAME));
     }
     #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {
@@ -198,8 +205,8 @@ pub(crate) fn os_config_dir() -> Result<PathBuf> {
 /// The data folder the operating system reports, ignoring every
 /// environment variable.
 pub(crate) fn os_data_dir() -> Result<PathBuf> {
-    if cfg!(test) {
-        return Ok(unit_test_home().join("os").join("data").join(NAME));
+    if let Some(home) = unit_test_home() {
+        return Ok(home.join("os").join("data").join(NAME));
     }
     #[cfg(all(feature = "test-trust", debug_assertions))]
     if let Some(home) = absolute_env("FILEPNT_TEST_OS_HOME") {

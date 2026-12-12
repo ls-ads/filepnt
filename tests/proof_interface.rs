@@ -296,9 +296,22 @@ fn version_flags_print_the_version() {
     for flag in ["-V", "--version"] {
         let output = filepnt().arg(flag).output().unwrap();
         assert!(output.status.success(), "{flag}: {output:?}");
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("filepnt {}\n", env!("CARGO_PKG_VERSION"))
+        // The version, then the commit and its date, so alpha builds differ.
+        let shown = String::from_utf8(output.stdout).unwrap();
+        let prefix = format!("filepnt {} (", env!("CARGO_PKG_VERSION"));
+        let rest = shown
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(")\n"))
+            .unwrap_or_else(|| panic!("{flag}: {shown:?}"));
+        let (commit, date) = rest.split_once(' ').unwrap_or_else(|| panic!("{shown:?}"));
+        assert!(
+            commit == "unknown"
+                || (commit.len() == 7 && commit.chars().all(|c| c.is_ascii_hexdigit())),
+            "{shown:?}"
+        );
+        assert!(
+            date == "unknown" || (date.len() == 10 && date.as_bytes()[4] == b'-'),
+            "{shown:?}"
         );
     }
     for path in [
