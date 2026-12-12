@@ -920,6 +920,33 @@ fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_js
 
 /// Perform what `install` prints (convention 4, `--run`): say what will
 /// change, set the allowance (typed confirmation), then register the server.
+/// The first file named `name` in a PATH folder given as an absolute path.
+/// On Windows `name.exe` and then `name.cmd`, the form npm installs.
+fn host_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let names = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
+    } else {
+        vec![name.to_owned()]
+    };
+    std::env::split_paths(&path)
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+        .find(|candidate| is_program(candidate))
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(path: &Path) -> bool {
+    path.is_file()
+}
+
 fn install_run(
     client: &str,
     root: &Path,
@@ -993,21 +1020,15 @@ fn install_run(
         }
         _ => {
             let command: Vec<String> = serde_json::from_value(snippet["command"].clone())?;
-            let run = |program: &str| {
-                std::process::Command::new(program)
+            // The host is looked up only in PATH folders given as absolute
+            // paths: never the current folder, filepnt's own folder or a
+            // relative entry, where a planted `claude` could wait.
+            let status = match host_on_path(&command[0]) {
+                Some(program) => std::process::Command::new(program)
                     .args(&command[1..])
                     .stdout(std::process::Stdio::null())
-                    .status()
-            };
-            let status = run(&command[0]);
-            // On Windows, npm installs Claude Code as `claude.cmd`, which a
-            // bare `claude` does not find.
-            #[cfg(windows)]
-            let status = match status {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    run(&format!("{}.cmd", command[0]))
-                }
-                status => status,
+                    .status(),
+                None => Err(std::io::ErrorKind::NotFound.into()),
             };
             let status = status.map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {

@@ -915,6 +915,44 @@ fn install_run_says_what_will_change_before_changing_it() {
     assert!(config_text(&fixture).contains(&folder_key(&served)));
 }
 
+#[test]
+fn install_run_finds_the_host_only_in_absolute_path_folders() {
+    let fixture = Fixture::new();
+    let served = fixture.0.join("served");
+    fs::create_dir(&served).unwrap();
+    // A claude planted in the project folder the person runs filepnt from,
+    // reachable only through the current folder or relative PATH entries.
+    let project = fixture.0.join("project");
+    let record = fixture.0.join("planted-ran.txt");
+    let planted = Fixture(project.clone());
+    stand_in_claude(&planted, &record);
+    let planted_dir = stand_ins(&project);
+    for name in ["claude", "claude.cmd", "claude.exe"] {
+        let from = planted_dir.join(name);
+        if from.exists() {
+            fs::copy(&from, project.join(name)).unwrap();
+        }
+    }
+    let relative = std::env::join_paths([
+        Path::new("."),
+        Path::new("stand-ins"),
+        stand_ins(&fixture.0).as_path(),
+    ])
+    .unwrap();
+    let mut command = fixture.command();
+    command
+        .current_dir(&project)
+        .env("PATH", &relative)
+        .args(["install", "mcp-claude-code"])
+        .arg(&served)
+        .arg("--run");
+    let ran = typing(command, None);
+    std::mem::forget(planted);
+    assert!(!ran.status.success(), "{ran:?}");
+    assert!(stderr(&ran).contains("was not found on PATH"), "{ran:?}");
+    assert!(!record.exists(), "a claude in the current folder ran");
+}
+
 // IFACE-034 -----------------------------------------------------------------
 
 #[test]
