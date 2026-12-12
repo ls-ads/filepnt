@@ -69,12 +69,24 @@ pub(crate) fn private_root(directory: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Whether the person is at a terminal to type an answer. In a test build
+/// `FILEPNT_TEST_TYPED` stands one in, the typed line piped on stdin (test
+/// seam; a release build cannot carry it, CORE-003).
+pub(crate) fn typing_terminal() -> bool {
+    use std::io::IsTerminal;
+    #[cfg(all(feature = "test-trust", debug_assertions))]
+    if std::env::var_os("FILEPNT_TEST_TYPED").is_some() {
+        return true;
+    }
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
 /// Ask the person at the keyboard to confirm a change that widens what can
 /// read private documents. Agents and harnesses have no terminal, so they
 /// cannot grant this themselves.
 pub(crate) fn confirm(action: &str, expected: &str) -> Result<()> {
-    use std::io::{IsTerminal, Write};
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    use std::io::Write;
+    if !typing_terminal() {
         bail!("{action} must be confirmed in an interactive terminal; run this command yourself");
     }
     eprint!("{action}\nType {expected} to confirm: ");

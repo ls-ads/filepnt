@@ -24,7 +24,7 @@
 
 use std::{
     fs,
-    io::{IsTerminal, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -690,7 +690,7 @@ fn ask(question: &str) -> Result<String> {
 }
 
 fn interactive() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    policy::typing_terminal()
 }
 
 /// Create profile `name` or merge the given fields into it.
@@ -921,6 +921,44 @@ pub(crate) fn edit() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grants(after: &Config, before: &Config) -> Vec<String> {
+        after
+            .new_trust(before)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn new_trust_names_a_converter_registration_and_a_retarget() {
+        let none = Config::default();
+        let converter = parse("[converter pdftotext]\npath = C:/tools/pdftotext.exe\n").unwrap();
+        assert_eq!(grants(&converter, &none), ["pdftotext"]);
+        let (_, question) = converter.new_trust(&none).remove(0);
+        assert!(question.contains("C:/tools/pdftotext.exe"), "{question}");
+        assert!(grants(&converter, &converter).is_empty());
+        let mut moved = converter.clone();
+        moved.converters[0].path = "C:/elsewhere/pdftotext.exe".into();
+        assert_eq!(grants(&moved, &converter), ["pdftotext"]);
+
+        let private = parse(
+            "[model local]\nendpoint = http://127.0.0.1:8000/v1\nmodel = m\nkey_env = KEY\nprivate = yes\n",
+        )
+        .unwrap();
+        assert!(grants(&private, &private).is_empty());
+        let retargets: [fn(&mut Model); 4] = [
+            |model| model.endpoint = "http://127.0.0.1:8001/v1".into(),
+            |model| model.model_id = "other".into(),
+            |model| model.key_env = Some("OTHER_KEY".into()),
+            |model| model.env_file = Some("C:/keys/model.env".into()),
+        ];
+        for retarget in retargets {
+            let mut after = private.clone();
+            retarget(&mut after.models[0]);
+            assert_eq!(grants(&after, &private), ["local"], "{:?}", after.models[0]);
+        }
+    }
 
     #[test]
     fn config_round_trips_and_names_new_trust() {

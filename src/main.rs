@@ -993,11 +993,23 @@ fn install_run(
         }
         _ => {
             let command: Vec<String> = serde_json::from_value(snippet["command"].clone())?;
-            let status = std::process::Command::new(&command[0])
-                .args(&command[1..])
-                .stdout(std::process::Stdio::null())
-                .status()
-                .map_err(|error| {
+            let run = |program: &str| {
+                std::process::Command::new(program)
+                    .args(&command[1..])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+            };
+            let status = run(&command[0]);
+            // On Windows, npm installs Claude Code as `claude.cmd`, which a
+            // bare `claude` does not find.
+            #[cfg(windows)]
+            let status = match status {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    run(&format!("{}.cmd", command[0]))
+                }
+                status => status,
+            };
+            let status = status.map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         anyhow::anyhow!(
                             "`claude` was not found on PATH; run the command `filepnt install mcp-claude-code` prints yourself"
@@ -1631,6 +1643,106 @@ mod tests {
             // The folder is the target on the CLI and fixed at server start on MCP.
             .filter(|id| !["help", "version", "directory"].contains(&id.as_str()))
             .collect()
+    }
+
+    /// Every command path a person can type, from the root down.
+    fn command_paths(command: &clap::Command, path: Vec<String>, paths: &mut Vec<Vec<String>>) {
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let mut inner = path.clone();
+            inner.push(sub.get_name().to_owned());
+            paths.push(inner.clone());
+            command_paths(sub, inner, paths);
+        }
+    }
+
+    #[test]
+    fn version_flags_print_the_version() {
+        for flag in ["-V", "--version"] {
+            let error = cli()
+                .try_get_matches_from(["filepnt", flag])
+                .err()
+                .unwrap_or_else(|| panic!("{flag} parsed as a command"));
+            assert_eq!(error.kind(), ErrorKind::DisplayVersion, "{flag}");
+            assert_eq!(
+                error.to_string(),
+                format!("filepnt {}\n", env!("CARGO_PKG_VERSION")),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_has_help_listing_its_flags_and_allowed_values() {
+        let root = cli();
+        let mut paths = vec![Vec::new()];
+        command_paths(&root, Vec::new(), &mut paths);
+        // Person-only commands are walked too, not just the operation table.
+        for person_only in ["config edit", "folder public", "install", "view", "mcp"] {
+            assert!(
+                paths.iter().any(|path| path.join(" ") == person_only),
+                "{person_only} not walked"
+            );
+        }
+        for path in &paths {
+            let command = path
+                .iter()
+                .try_fold(&root, |parent, word| parent.find_subcommand(word))
+                .unwrap();
+            for flag in ["-h", "--help"] {
+                let words = std::iter::once("filepnt")
+                    .chain(path.iter().map(String::as_str))
+                    .chain(std::iter::once(flag));
+                let error = cli()
+                    .try_get_matches_from(words)
+                    .err()
+                    .unwrap_or_else(|| panic!("{path:?} {flag} ran the command"));
+                assert_eq!(error.kind(), ErrorKind::DisplayHelp, "{path:?} {flag}");
+                let help = error.to_string();
+                for argument in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                    if let Some(long) = argument.get_long() {
+                        assert!(
+                            help.contains(&format!("--{long}")),
+                            "{path:?} {flag} does not list --{long}:\n{help}"
+                        );
+                    }
+                    if argument.get_action().takes_values() {
+                        for value in argument
+                            .get_possible_values()
+                            .iter()
+                            .filter(|value| !value.is_hide_set())
+                        {
+                            assert!(
+                                help.contains(value.get_name()),
+                                "{path:?} {flag} does not list the value {}:\n{help}",
+                                value.get_name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_cli_noun_verb_mirrors_its_mcp_verb_noun() {
+        // The standard single-word commands are the documented exceptions:
+        // the tool has the command's own name.
+        const SINGLE_WORD: &[&str] = &["status", "check", "index", "search", "prune", "env-names"];
+        let mut single = Vec::new();
+        for (tool, command) in operations::OPERATIONS {
+            match command.split(' ').collect::<Vec<_>>()[..] {
+                [noun, verb] => assert!(
+                    *tool == format!("{verb}_{noun}") || *tool == format!("{verb}_{noun}s"),
+                    "`{command}` does not mirror the tool {tool}"
+                ),
+                [word] => {
+                    assert_eq!(*tool, word.replace('-', "_"), "`{command}`");
+                    single.push(word);
+                }
+                _ => panic!("`{command}` is neither one word nor `noun verb`"),
+            }
+        }
+        assert_eq!(single, SINGLE_WORD, "undocumented single-word commands");
     }
 
     #[test]

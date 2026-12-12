@@ -154,6 +154,36 @@ fn civil_date(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The upgrade check reads the schema on a connection that cannot write
+    /// (MCP-002, A17).
+    #[test]
+    fn the_upgrade_checks_connection_cannot_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "filepnt-readonly-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("with space#and%marks.sqlite3");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let check = super::read_only(&path).unwrap();
+        assert!(crate::annotations::needs_upgrade(&check).unwrap());
+        let refused = check
+            .execute_batch("CREATE TABLE added (x); INSERT INTO events DEFAULT VALUES;")
+            .unwrap_err();
+        assert!(refused.to_string().contains("readonly"), "{refused}");
+        drop(check);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn civil_dates_match_known_days() {
         assert_eq!(super::civil_date(0), "1970-01-01");

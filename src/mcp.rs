@@ -1228,6 +1228,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_schema_bound_equals_its_limit() {
+        // (tool, property) -> (minimum, maximum) as src/limits.rs holds them.
+        let mut expected: std::collections::BTreeMap<(String, String), (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for tool in [
+            "list_files",
+            "list_events",
+            "list_plans",
+            "show_plan",
+            "search",
+        ] {
+            expected.insert((tool.into(), "limit".into()), (1, limits::LIST));
+        }
+        for (tool, property, bounds) in [
+            ("annotate_files", "limit", (1, limits::BATCH)),
+            (
+                "annotate_files",
+                "budget_tokens",
+                (1, limits::BUDGET_TOKENS),
+            ),
+            (
+                "standardize_tags",
+                "budget_tokens",
+                (1, limits::BUDGET_TOKENS),
+            ),
+            ("prune", "keep_days", (1, limits::KEEP_DAYS)),
+            ("add_job", "minutes", (1, limits::MINUTES)),
+            ("read_file", "limit", (1, limits::READ_LIMIT)),
+            ("read_file", "offset", (0, limits::READ_OFFSET)),
+        ] {
+            expected.insert((tool.into(), property.into()), bounds);
+        }
+        let mut found = std::collections::BTreeMap::new();
+        for tool in tools()["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            for (property, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                // Every bounded number is one of the shared limits.
+                if let Some(maximum) = schema["maximum"].as_u64() {
+                    let minimum = schema["minimum"].as_u64().unwrap();
+                    found.insert((name.to_owned(), property.clone()), (minimum, maximum));
+                }
+            }
+        }
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn null_and_empty_fields_are_left_out_of_results() {
+        let query = std::collections::BTreeMap::new();
+        let raw = json!({"kept":0,"flag":false,"gone":null,"empty_list":[],"empty_object":{},
+            "empty_text":"","nested":{"gone":null,"rows":[{"gone":"","kept":"x"}],"kept":1},
+            "items":[]});
+        assert_eq!(
+            shape("check", raw.clone(), true, false, &query),
+            json!({"kept":0,"flag":false,"nested":{"rows":[{"kept":"x"}],"kept":1},"items":[]})
+        );
+        // A paged list keeps next_cursor, null on its last page.
+        let paged = shape("list_files", raw, true, false, &query);
+        assert!(paged["next_cursor"].is_null());
+        assert!(paged.get("next_cursor").is_some(), "{paged}");
+        assert!(paged.get("gone").is_none(), "{paged}");
+    }
+
+    #[test]
     fn embedded_tags_and_sensitivity_reasons_are_content() {
         let mut files = json!({"items":[{"file_id":1,"metadata":{"kind":"image","format":
             {"make":"Maker","model":"Camera","capture_date":"2026:12:11 10:00:00","width":4,"height":3,"source":"exif"}}},

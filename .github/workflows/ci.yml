@@ -24,6 +24,17 @@ jobs:
       - run: cargo test --locked --features test-trust
       # The seam-free build: the real OS lookup ignores every decoy (CORE-003).
       - run: cargo test --locked --test seam_free
+      # A release build with the test seam must not compile (CORE-003): the
+      # step fails if it builds, or if it fails for any other reason.
+      - name: release build refuses the test seam
+        shell: bash
+        run: |
+          if cargo build --locked --release --features test-trust 2> release-seam.log; then
+            echo "a release build with test-trust compiled; the compile_error! guard is gone"; exit 1
+          fi
+          if ! grep -q "test-trust is a test seam and cannot be built in release" release-seam.log; then
+            cat release-seam.log; echo "the release build failed, but not on the seam guard"; exit 1
+          fi
 
   dependencies:
     runs-on: ubuntu-latest
