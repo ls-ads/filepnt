@@ -2910,7 +2910,7 @@ fn writes_record_their_message_and_report_what_changed() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|event| event["run_id"].to_string() == run)
+        .filter(|event| event["run_id"].as_i64() == run.parse().ok())
         .collect();
     assert!(from_run.len() >= 2, "{latest}");
     assert!(
