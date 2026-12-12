@@ -59,6 +59,6 @@ The server still starts in such a folder, so the person's client can show why: i
 
 ## The test seam
 
-The Cargo feature `test-trust` lets an environment variable stand in for the operating system's config folder, so the integration tests can grant allowances. It also lets an environment variable stand in for a terminal, and one stand in for the operating system's scheduler. The seam exists only in debug builds with the feature, and a release build with the feature does not compile. A build without it ignores the variables, which `tests/seam_free.rs` checks.
+The Cargo feature `test-trust` lets an environment variable stand in for the operating system's config folder, so the integration tests can grant allowances. It also lets environment variables stand in for a terminal, for the person typing a confirmation, and for the operating system's scheduler. The seam exists only in debug builds with the feature, and a release build with the feature does not compile. A build without it ignores the variables, which `tests/seam_free.rs` checks.
 
 Known limit: `cargo install --debug --features test-trust` still produces a binary that carries the seam. In that binary, an environment variable can grant folder allowances and make a script count as the person. Never install filepnt that way.

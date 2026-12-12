@@ -8,6 +8,7 @@
 
 ### Changed
 
+- On Windows, `install mcp-claude-code --run` also finds Claude Code installed by npm as `claude.cmd`.
 - Fields the person wrote carry forward to a file's next revision as theirs: no agent or model run replaces them until the person changes or clears them, and `--plan` lists them as it does for one revision.
 - A batch the person confirmed at a terminal replaces only the hand-written fields they were shown, whatever files a skipped one lets it reach; others are left and counted in `kept_unconfirmed`.
 - Over MCP, a folder that has never been indexed answers every call with "run `filepnt index` first", even when the shared database holds other folders.
