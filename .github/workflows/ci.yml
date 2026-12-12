@@ -35,3 +35,9 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --locked check advisories bans sources
+      # Every action is pinned to a full commit SHA (CORE-002).
+      - name: actions are pinned
+        run: |
+          if grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE '@[0-9a-f]{40}( |$)'; then
+            echo "pin every action to a full commit SHA"; exit 1
+          fi
