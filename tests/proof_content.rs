@@ -2284,11 +2284,14 @@ fn a_decoy_at_the_old_path_detaches_nothing_and_the_person_settles_it() {
         }
         fs::write(fixture.path("note.txt"), "a different file at the old path").unwrap();
         agent_indexes(&fixture);
-        // The agent's tags on the decoy are its own; the person's summary is
-        // kept whichever file the agent names.
+        // The agent's tags on the decoy never displace the person's record:
+        // saved as the decoy's own, or refused where the decoy took the
+        // original's freed identity (an inode reused, as on ext4). The
+        // person's summary is kept whichever file the agent names.
         let tagged = agent_submits(&fixture, "note.txt", "tag", json!({"tags":["decoy"]}));
-        assert!(
-            tagged["result"]["isError"].is_null(),
+        assert_eq!(
+            kept_paths(&fixture, "Mine, the original.").len(),
+            1,
             "copied {copied}: {tagged}"
         );
         for name in ["note.txt", "moved.txt"] {
@@ -2517,4 +2520,53 @@ fn without_content_private_items_do_not_count_toward_totals() {
     assert_eq!(batch["items"].as_array().unwrap().len(), 11, "{batch}");
     assert!(batch.get("tokens_used").is_none(), "{batch}");
     assert!(batch.get("changed").is_none(), "{batch}");
+}
+
+/// A later file that takes a freed identity at the same path, as ext4 gives
+/// a new file the inode just freed, is told apart by its creation time: an
+/// agent's write to it never writes over the person's record, and the
+/// person settles it before their own write does (AUG-007). The reuse is
+/// made here by recording an earlier creation time, since NTFS and APFS do
+/// not hand a freed identity straight back.
+#[test]
+fn a_file_reusing_a_freed_identity_never_writes_over_the_persons_record() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path("note.txt"),
+        "the person's own note, long enough to be told apart by content. ",
+    )
+    .unwrap();
+    with_fake_model(&fixture);
+    fixture.run("index");
+    by_hand_at(&fixture, "note.txt", "Mine, the original.");
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE file_annotations SET data=json_set(data,'$.observed.created_ns','1')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    for (task, result) in [
+        ("tag", json!({"tags":["decoy"]})),
+        ("summarize", json!({"summary":"An agent's."})),
+    ] {
+        let refused = agent_submits(&fixture, "note.txt", task, result);
+        assert_eq!(refused["result"]["isError"], true, "{task}: {refused}");
+        assert_eq!(kept_paths(&fixture, "Mine, the original.").len(), 1);
+    }
+    // The person's own write is theirs to make: it takes the record over,
+    // as its next version.
+    let id = id_of(&fixture, "note.txt").to_string();
+    let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+    let output = set_from(
+        &fixture,
+        true,
+        &id,
+        &json!({"summary":"Mine, again.","model":"s","revision":revision}),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let written: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(written["annotation"]["version"], 2, "{written}");
+    assert_eq!(kept_paths(&fixture, "Mine, again.").len(), 1);
 }

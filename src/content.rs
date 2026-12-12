@@ -965,6 +965,30 @@ impl Inventory {
                 return Err(self.keep(path, actor, &held)?);
             }
         }
+        // A record kept under this identity that is not this file's own, as
+        // when a later file reuses a freed inode, would be written over: a
+        // guarded actor never does that to the person's fields, and the
+        // person settles it first unless their write takes it over (AUG-007).
+        if found.own.is_none()
+            && let Some(other) = found
+                .others
+                .iter()
+                .find(|kept| kept.identity == identity && adopted.as_deref() != Some(&identity))
+        {
+            let theirs: Vec<&str> = annotations::FIELDS
+                .iter()
+                .copied()
+                .filter(|field| annotations::by_person(&other.data, field))
+                .collect();
+            if !person && !theirs.is_empty() {
+                return Err(self.keep(path, actor, &theirs)?);
+            }
+            if person && other.persons() {
+                bail!(
+                    "another file's record is kept under this file's identity; run `filepnt annotation settle` for this file first"
+                );
+            }
+        }
         if let Some(allowed) = &update.replaceable
             && let Some(field) = replaced.iter().find(|field| !allowed.contains(field))
         {
