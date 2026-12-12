@@ -3,7 +3,10 @@
 //! MCP lack; moving, finding and inspecting rows are presentation.
 //!
 //! It re-reads the database when another process changes it, which SQLite
-//! reports through `PRAGMA data_version`, and on `Ctrl-l`.
+//! reports through `PRAGMA data_version`, and on `Ctrl-l`. While idle it
+//! checks that counter at most once a second, with no network and no file
+//! read, and redraws only when the counter changed or an event arrived
+//! (convention 11.5).
 
 pub mod theme;
 
@@ -518,6 +521,10 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
+/// How long the viewer waits for input before it checks the store's change
+/// counter: at most once a second (convention 11.5).
+const IDLE_CHECK: Duration = Duration::from_millis(1000);
+
 pub fn run(inventory: &Inventory) -> Result<()> {
     let (theme, problem) = theme::load();
     let mut app = App::new(inventory.root().display().to_string(), problem);
@@ -525,16 +532,22 @@ pub fn run(inventory: &Inventory) -> Result<()> {
     let mut version = inventory.data_version()?;
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
+        let mut redraw = true;
         loop {
-            terminal.draw(|frame| draw(frame, &mut app, &theme))?;
-            if !event::poll(Duration::from_millis(500))? {
+            if redraw {
+                terminal.draw(|frame| draw(frame, &mut app, &theme))?;
+            }
+            if !event::poll(IDLE_CHECK)? {
                 let current = inventory.data_version()?;
-                if current != version {
+                redraw = current != version;
+                if redraw {
                     version = current;
                     app.read(inventory)?;
                 }
                 continue;
             }
+            // Any event, a resize included, redraws.
+            redraw = true;
             let Event::Key(key) = event::read()? else {
                 continue;
             };
