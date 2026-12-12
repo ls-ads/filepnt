@@ -2053,3 +2053,81 @@ fn the_person_confirms_the_pairs_asked_and_a_changed_index_replaces_nothing() {
     assert_eq!(summary("a.txt"), "Mine again, a.");
     assert_eq!(summary("b.txt"), "Mine, b.");
 }
+
+/// An inventory made before records kept their file's path: the person's
+/// upgrade gives each record whose file is still there its path, so an
+/// edit in place keeps the fields; a record whose file is gone keeps none
+/// and never attaches by identity alone (AUG-007).
+#[test]
+fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
+    let fixture = Fixture::new();
+    for name in ["kept.txt", "gone.txt"] {
+        fs::write(fixture.path(name), format!("the note {name}")).unwrap();
+    }
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
+    ));
+    fixture.run("index");
+    for name in ["kept.txt", "gone.txt"] {
+        let id = id_of(&fixture, name).to_string();
+        let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+        set_by_hand(
+            &fixture,
+            &id,
+            json!({"summary":format!("Mine, {name}."),"model":"s","revision":revision}),
+        );
+    }
+    // The store as the previous format kept it: no path column.
+    let database = fixture.0.join("inventory.sqlite3");
+    {
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch(
+            "DROP INDEX file_annotations_path;
+             ALTER TABLE file_annotations DROP COLUMN path;",
+        )
+        .unwrap();
+    }
+    fs::remove_file(fixture.path("gone.txt")).unwrap();
+    // An agent cannot upgrade it; the person's index does.
+    let refused = fixture.mcp_response(&[], "list_files", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    fixture.run("index");
+    let paths: Vec<(String, Option<String>)> = {
+        let db = rusqlite::Connection::open(&database).unwrap();
+        let mut statement = db
+            .prepare("SELECT data, path FROM file_annotations ORDER BY data")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    for (data, path) in &paths {
+        if data.contains("Mine, kept.txt.") {
+            assert!(
+                path.as_deref()
+                    .is_some_and(|path| path.ends_with("kept.txt")),
+                "{paths:?}"
+            );
+        } else {
+            assert_eq!(path, &None, "{paths:?}");
+        }
+    }
+    // Edited in place, the file keeps its identity and changes its content:
+    // its recorded path is what keeps the person's fields.
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.path("kept.txt"))
+            .unwrap();
+        file.write_all(b", edited").unwrap();
+    }
+    fixture.run("index");
+    let id = id_of(&fixture, "kept.txt").to_string();
+    let plan = fixture.run_args(&["file", "summarize", &id, "--model", "fake", "--plan"]);
+    assert_eq!(plan["replaces_hand_written"], json!(["summary"]), "{plan}");
+}

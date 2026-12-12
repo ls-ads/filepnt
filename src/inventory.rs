@@ -211,14 +211,14 @@ pub(crate) fn timestamp(time: std::io::Result<SystemTime>) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn platform_metadata(_path: &Path, metadata: &fs::Metadata) -> Value {
+pub(crate) fn platform_metadata(_path: &Path, metadata: &fs::Metadata) -> Value {
     use std::os::unix::fs::MetadataExt;
     json!({"identity":format!("{}:{}",metadata.dev(),metadata.ino()),
         "links":metadata.nlink(),"mode":metadata.mode(),"uid":metadata.uid(),"gid":metadata.gid()})
 }
 
 #[cfg(windows)]
-fn platform_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
+pub(crate) fn platform_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
     use std::os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -341,8 +341,9 @@ impl Inventory {
         db.execute_batch(crate::annotations::STORE_SCHEMA)?;
         // Only the CLI migrates (MCP-002); an agent's open found nothing to do.
         if upgrade {
-            crate::annotations::add_path_column(&db)?;
+            let added = crate::annotations::add_path_column(&db)?;
             crate::annotations::migrate(&db)?;
+            crate::annotations::record_paths(&db, added)?;
         }
         let root_key = path_key(&root);
         // A folder's first index is the person's: over MCP, a folder never

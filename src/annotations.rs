@@ -119,13 +119,15 @@ impl Store<'_> {
         path: &Path,
         revision: &str,
     ) -> Result<Option<(String, String, Value)>> {
+        let hash = content_hash(revision);
         if !has_column(self, "file_annotations", "path")? {
+            // A store from before paths were kept: its content must agree.
             return Ok(self
                 .get(identity)?
+                .filter(|(stored, _)| !hash.is_empty() && content_hash(stored) == hash)
                 .map(|(stored, data)| (identity.to_owned(), stored, data)));
         }
         let path = path_text(path);
-        let hash = content_hash(revision);
         let row = |sql: &str, value: &str| -> Result<Vec<Row>> {
             let mut statement = self.prepare(sql)?;
             let rows = statement.query_map([value], |row| {
@@ -141,10 +143,10 @@ impl Store<'_> {
             .into_iter()
             .next()
         {
-            // A record from before paths were kept agrees as it did.
-            if found.3.is_none()
-                || found.3.as_deref() == Some(path.as_str())
-                || content_hash(&found.1) == hash
+            // A record the upgrade found no file for (no path) agrees only
+            // by its content: identity alone never brings fields.
+            if found.3.as_deref() == Some(path.as_str())
+                || (!hash.is_empty() && content_hash(&found.1) == hash)
             {
                 return decode(found);
             }
@@ -274,14 +276,77 @@ pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> Result<b
     )?)
 }
 
-/// Give an annotation store the `path` column records keep (AUG-007).
-pub(crate) fn add_path_column(db: &Connection) -> Result<()> {
-    if !has_column(db, "file_annotations", "path")? {
+/// Give an annotation store the `path` column records keep (AUG-007), and
+/// say whether it was added now.
+pub(crate) fn add_path_column(db: &Connection) -> Result<bool> {
+    let added = !has_column(db, "file_annotations", "path")?;
+    if added {
         db.execute_batch("ALTER TABLE file_annotations ADD COLUMN path TEXT;")?;
     }
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS file_annotations_path ON file_annotations(path);",
     )?;
+    Ok(added)
+}
+
+/// The person's upgrade: give every record kept from before paths were
+/// kept the path of the file it still belongs to, in the shared store and
+/// in private folders' stores. A file counts only when it is on disk with
+/// the identity the record is stored under. A record left without a path
+/// has no file; it agrees with a file by content alone (AUG-007).
+pub(crate) fn record_paths(db: &Connection, added: bool) -> Result<()> {
+    // Once, with the column: a record left without a path stays so.
+    if !added {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    let mut privacy = Privacy::default();
+    let mut private: HashMap<PathBuf, Connection> = HashMap::new();
+    let mut statement = tx.prepare("SELECT root, path, metadata FROM files")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(metadata) = serde_json::from_str::<Value>(&row.get::<_, String>(2)?) else {
+            continue;
+        };
+        let Ok(identity) = identity(&metadata) else {
+            continue;
+        };
+        let absolute = key_path(&row.get::<_, Vec<u8>>(0)?).join(row.get::<_, String>(1)?);
+        let Ok(on_disk) = std::fs::symlink_metadata(&absolute) else {
+            continue;
+        };
+        let live = crate::inventory::platform_metadata(&absolute, &on_disk);
+        if live["identity"].as_str() != Some(identity.as_str()) {
+            continue;
+        }
+        let record = "UPDATE file_annotations SET path=?1 WHERE identity=?2 AND path IS NULL";
+        let values = params![path_text(&absolute), identity];
+        match privacy.file_root(&absolute) {
+            Ok(None) => {
+                tx.execute(record, values)?;
+            }
+            Ok(Some(private_root)) => {
+                if !private_store_exists(&private_root) {
+                    continue;
+                }
+                if !private.contains_key(&private_root) {
+                    let Ok(store) = private_store(&private_root) else {
+                        continue;
+                    };
+                    store.execute_batch("BEGIN")?;
+                    private.insert(private_root.clone(), store);
+                }
+                private[&private_root].execute(record, values)?;
+            }
+            Err(_) => {}
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for store in private.values() {
+        store.execute_batch("COMMIT")?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -749,6 +814,20 @@ mod tests {
         // A new identity at the record's path takes the record.
         let found = store.find("8:1", &first, &unrelated).unwrap().unwrap();
         assert_eq!(found.0, "7:42");
+        // A record the upgrade found no file for has no path: only its
+        // content agrees, never its identity alone.
+        db.execute("UPDATE file_annotations SET path=NULL", [])
+            .unwrap();
+        assert!(store.find("7:42", &first, &unrelated).unwrap().is_none());
+        assert!(store.find("7:42", &other, &same).unwrap().is_some());
+        // So for a store from before the column.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(STORE_SCHEMA).unwrap();
+        let old = Store::Main(&old);
+        old.put("7:42", &format!("7:42:5:1.0:{}", hash('a')), &data)
+            .unwrap();
+        assert!(old.find("7:42", &other, &unrelated).unwrap().is_none());
+        assert!(old.find("7:42", &other, &same).unwrap().is_some());
     }
 
     /// A store from before the person's marks: its labels are no one's, so a
