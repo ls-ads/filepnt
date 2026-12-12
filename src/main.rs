@@ -311,6 +311,8 @@ enum Command {
         file: FileArgs,
         #[command(flatten)]
         options: tasks::Options,
+        #[command(flatten)]
+        ask: tasks::Ask,
     },
     /// Prepare a document tagging task or run it with a configured model. `file tag FILE` works without a directory.
     #[command(name = "internal-tag")]
@@ -319,6 +321,8 @@ enum Command {
         file: FileArgs,
         #[command(flatten)]
         options: tasks::Options,
+        #[command(flatten)]
+        ask: tasks::Ask,
     },
     /// Prepare a document content classification or run it with a configured model. `file classify FILE` works without a directory.
     #[command(name = "internal-classify")]
@@ -327,6 +331,8 @@ enum Command {
         file: FileArgs,
         #[command(flatten)]
         options: tasks::Options,
+        #[command(flatten)]
+        ask: tasks::Ask,
     },
     /// Save a prepared task's result supplied as JSON on stdin.
     #[command(name = "internal-save-task")]
@@ -338,6 +344,10 @@ enum Command {
         /// only the folder).
         #[arg(long)]
         task: String,
+        /// Read the JSON from this file instead of stdin. Data piped on stdin
+        /// counts as a script, so the person at a terminal uses this.
+        #[arg(long = "file", value_name = "PATH")]
+        input: Option<PathBuf>,
     },
     /// List the model tasks filepnt can run or prepare.
     #[command(name = "internal-task-list")]
@@ -485,6 +495,10 @@ enum AnnotationAction {
         /// Refuse unless the annotation is still at this version.
         #[arg(long)]
         expect_version: Option<u64>,
+        /// Read the JSON from this file instead of stdin. Data piped on stdin
+        /// counts as a script, so the person at a terminal uses this.
+        #[arg(long = "file", value_name = "PATH")]
+        input: Option<PathBuf>,
     },
 }
 
@@ -784,7 +798,7 @@ fn command_scope(
 ) -> Result<(PathBuf, Option<tasks::FileTarget>)> {
     let file = match command {
         // A tag mapping belongs to the folder, not to one file.
-        Command::SaveTask { file, task } if task == "standardize_tags" => {
+        Command::SaveTask { file, task, .. } if task == "standardize_tags" => {
             ensure!(
                 file.file_id.is_none(),
                 "standardize_tags is for the whole folder; give the folder only"
@@ -1309,38 +1323,53 @@ fn run() -> Result<()> {
                 AnnotationAction::Set {
                     file_id,
                     expect_version,
+                    input,
                     ..
                 },
-        } => inventory.annotate_file(file_id, read_json()?, &actor, expect_version)?,
-        Command::Summarize { options, .. } => tasks::run(
+        } => inventory.annotate_file(
+            file_id,
+            read_json(input.as_deref())?,
+            &actor,
+            expect_version,
+        )?,
+        Command::Summarize { options, ask, .. } => tasks::run_asking(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Summarize),
             options,
+            ask,
             &actor,
         )?,
-        Command::Tag { options, .. } => tasks::run(
+        Command::Tag { options, ask, .. } => tasks::run_asking(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Tag),
             options,
+            ask,
             &actor,
         )?,
-        Command::Classify { options, .. } => tasks::run(
+        Command::Classify { options, ask, .. } => tasks::run_asking(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Classify),
             options,
+            ask,
             &actor,
         )?,
-        Command::SaveTask { task, .. } if task == "standardize_tags" => {
-            standardize::submit(&inventory, read_json()?, &actor)?
+        Command::SaveTask { task, input, .. } if task == "standardize_tags" => {
+            standardize::submit(&inventory, read_json(input.as_deref())?, &actor)?
         }
-        Command::SaveTask { task, .. } => {
+        Command::SaveTask { task, input, .. } => {
             let id = file_target
                 .context("select a task file")?
                 .resolve(&inventory)?;
-            tasks::submit(&inventory, id, task.parse()?, read_json()?, &actor)?
+            tasks::submit(
+                &inventory,
+                id,
+                task.parse()?,
+                read_json(input.as_deref())?,
+                &actor,
+            )?
         }
         Command::StandardizeTags {
             model,
@@ -1478,28 +1507,34 @@ impl Output {
 }
 
 /// Who runs a command from the command line, as the family records it: the
-/// person at a terminal (`cli:terminal`) or a script (`cli:script`), which is
-/// guarded like an agent. A command that reads JSON on stdin is still the
-/// person's when its errors go to a terminal.
+/// person at a terminal (`cli:terminal`, stdin is a terminal) or a script
+/// (`cli:script`), which is guarded like an agent. Data piped on stdin makes
+/// a call a script; the person gives it with `--file PATH` instead.
 fn command_line_actor() -> String {
     use std::io::IsTerminal;
     #[cfg(all(feature = "test-trust", debug_assertions))]
     if std::env::var_os("FILEPNT_TEST_TERMINAL").is_some() {
         return "cli:terminal".into();
     }
-    if std::io::stdin().is_terminal() || std::io::stderr().is_terminal() {
+    if std::io::stdin().is_terminal() {
         "cli:terminal".into()
     } else {
         "cli:script".into()
     }
 }
 
-fn read_json<T: serde::de::DeserializeOwned>() -> Result<T> {
+fn read_json<T: serde::de::DeserializeOwned>(path: Option<&Path>) -> Result<T> {
     const MAX_INPUT: u64 = 64 * 1024;
     let mut input = Vec::new();
-    std::io::stdin()
-        .take(MAX_INPUT + 1)
-        .read_to_end(&mut input)?;
+    match path {
+        Some(path) => fs::File::open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut input)?,
+        None => std::io::stdin()
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut input)?,
+    };
     if input.len() as u64 > MAX_INPUT {
         bail!("JSON input exceeds size limit");
     }
@@ -1523,6 +1558,18 @@ mod tests {
         "submit_task: mcp result",
         "submit_task: mcp revision",
         "set_annotation: mcp annotation",
+        // `--file PATH` is the person's way to give that JSON without a pipe,
+        // since piped data counts as a script.
+        "set_annotation: cli input",
+        "submit_task: cli input",
+        // An agent never replaces the person's hand-written fields, so only
+        // the person plans or confirms replacing them.
+        "summarize_file: cli plan",
+        "summarize_file: cli yes",
+        "tag_file: cli plan",
+        "tag_file: cli yes",
+        "classify_file: cli plan",
+        "classify_file: cli yes",
     ];
 
     fn cli_arguments(command: &clap::Command) -> BTreeSet<String> {

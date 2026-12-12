@@ -27,6 +27,8 @@ pub struct Inventory {
     /// Whether an agent is reading over MCP; the person sees detected
     /// sensitivity at once, an agent from the next scan (SAFE-007).
     pub(crate) agent: bool,
+    /// Why an agent's server may not use this inventory, if it may not.
+    pub(crate) refusal: Option<&'static str>,
 }
 
 #[cfg(unix)]
@@ -188,17 +190,24 @@ impl Inventory {
             bail!("database must be a regular file");
         }
 
-        // An agent's start creates no inventory (MCP-002).
-        if !upgrade && !database.exists() {
-            bail!("there is no inventory here yet; run `filepnt index` first");
+        // An agent's start creates no inventory and upgrades none (MCP-002).
+        // The server still starts, on an empty in-memory inventory, and every
+        // call answers with the refusal, so the person's client shows why.
+        let mut refusal = None;
+        if !upgrade {
+            if !database.exists() {
+                refusal = Some("there is no inventory here yet; run `filepnt index` first");
+            } else if crate::annotations::needs_upgrade(&Connection::open(&database)?)? {
+                refusal = Some(
+                    "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first",
+                );
+            }
         }
-        let db = Connection::open(&database)?;
+        let db = match refusal {
+            Some(_) => Connection::open_in_memory()?,
+            None => Connection::open(&database)?,
+        };
         db.busy_timeout(Duration::from_secs(5))?;
-        if !upgrade && crate::annotations::needs_upgrade(&db)? {
-            bail!(
-                "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first"
-            );
-        }
         db.execute_batch(include_str!("schema.sql"))?;
         let has_message: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",
@@ -233,6 +242,7 @@ impl Inventory {
             database,
             adapters: crate::content::Adapters::default(),
             agent: false,
+            refusal,
         })
     }
 

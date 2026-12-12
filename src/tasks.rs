@@ -243,6 +243,17 @@ pub(crate) struct Options {
     pub(crate) skip_indexing: bool,
 }
 
+/// What the person may add to a single-file run from the command line.
+#[derive(Args)]
+pub(crate) struct Ask {
+    /// List the hand-written fields this run would replace, and change nothing.
+    #[arg(long, conflicts_with = "yes")]
+    pub(crate) plan: bool,
+    /// Replace hand-written fields without asking.
+    #[arg(long)]
+    pub(crate) yes: bool,
+}
+
 #[derive(Args, Deserialize)]
 pub(crate) struct BatchOptions {
     #[command(flatten)]
@@ -416,6 +427,68 @@ pub(crate) fn run(
     }
     let mut runner = Runner::new(&options.model)?;
     process(inventory, file, &tasks, &mut runner, actor)
+}
+
+/// The annotation fields these tasks write.
+fn fields(tasks: &Tasks) -> Vec<&'static str> {
+    tasks
+        .0
+        .iter()
+        .flat_map(|task| match task {
+            Task::Summarize => &["summary"][..],
+            Task::Tag => &["tags"][..],
+            Task::Classify => &["sexual_content", "private_info"][..],
+        })
+        .copied()
+        .collect()
+}
+
+/// A single-file run from the command line. With `--plan` it lists the
+/// hand-written fields the run would replace and changes nothing; at a
+/// terminal, a run that would replace one asks first unless `--yes`.
+pub(crate) fn run_asking(
+    inventory: &mut Inventory,
+    target: FileTarget,
+    tasks: Tasks,
+    options: Options,
+    ask: Ask,
+    actor: &str,
+) -> Result<Value> {
+    if options.model == models::CALLER || !(ask.plan || actor == "cli:terminal") || ask.yes {
+        ensure!(
+            !ask.plan || options.model != models::CALLER,
+            "--plan needs --model NAME"
+        );
+        return run(inventory, target, tasks, options, actor);
+    }
+    refresh(inventory, &options, actor)?;
+    let file = target.resolve(inventory)?;
+    let replaced = inventory.hand_written(file, &fields(&tasks))?;
+    if ask.plan {
+        return Ok(
+            json!({"status":"planned","file_id":file,"task":tasks.name(),
+            "model":options.model,"replaces_hand_written":replaced}),
+        );
+    }
+    if !replaced.is_empty() {
+        use std::io::Write;
+        eprint!(
+            "this run replaces what you wrote by hand: {}. It is kept as history. Replace it? [y/N] ",
+            replaced.join(", ")
+        );
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        ensure!(
+            matches!(answer.trim(), "y" | "Y" | "yes"),
+            "nothing changed; pass --yes to replace the hand-written fields without asking"
+        );
+    }
+    let options = Options {
+        skip_indexing: true,
+        ..options
+    };
+    run(inventory, FileTarget::Id(file), tasks, options, actor)
 }
 
 /// `annotate`: run tasks over many files with one index refresh and one

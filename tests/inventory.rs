@@ -2373,10 +2373,14 @@ fn earlier_registry_and_folder_names_are_migrated() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}})
     )
     .unwrap();
-    // There is no inventory in that data folder yet, so the server refuses
-    // rather than create one (MCP-002).
+    // There is no inventory in that data folder yet: the server starts and
+    // refuses the call rather than create one (MCP-002).
     let served = server.wait_with_output().unwrap();
-    assert!(!served.status.success(), "{served:?}");
+    assert!(served.status.success(), "{served:?}");
+    assert!(
+        String::from_utf8_lossy(&served.stdout).contains("run `filepnt index` first"),
+        "{served:?}"
+    );
     assert_eq!(
         names(),
         ["Filepnt"],
@@ -3262,16 +3266,12 @@ fn mcp_start_changes_nothing_of_the_persons() {
     )
     .unwrap();
     drop(db);
-    let refused = fixture
-        .command()
-        .arg("mcp")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "{refused:?}");
+    // The server starts, and every call answers with the refusal.
+    let refused = fixture.mcp_response(&[], "status", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("run `filepnt index` first"),
-        "{refused:?}"
+        refused.to_string().contains("run `filepnt index` first"),
+        "{refused}"
     );
     let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
     let legacy: bool = db
@@ -3288,13 +3288,8 @@ fn mcp_start_changes_nothing_of_the_persons() {
     db.execute_batch("DROP TABLE annotations; DROP TABLE detected_sensitive;")
         .unwrap();
     drop(db);
-    let refused = fixture
-        .command()
-        .arg("mcp")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "{refused:?}");
+    let refused = fixture.mcp_response(&[], "status", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
     fixture.run("index");
     fixture.mcp("read_file", json!({"file_id":1}));
     let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
@@ -3409,7 +3404,23 @@ fn a_script_is_guarded_like_an_agent() {
         &json!({"tags":["scripted"],"model":"synthetic","revision":revision}),
     );
     assert!(!script.status.success(), "{script:?}");
-    assert!(String::from_utf8_lossy(&script.stderr).contains("written by the person"));
+    let refusal = String::from_utf8_lossy(&script.stderr);
+    assert!(refusal.contains("written by the person"), "{refusal}");
+    assert!(refusal.contains("--file PATH"), "{refusal}");
+    // The person gives the same data without a pipe.
+    let input = fixture.0.join("annotation.json");
+    fs::write(
+        &input,
+        json!({"tags":["mine","more"],"model":"synthetic","revision":revision}).to_string(),
+    )
+    .unwrap();
+    let mut by_file = fixture.command();
+    let by_file = as_person(&mut by_file)
+        .args(["annotation", "set", "1", "--file"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(by_file.status.success(), "{by_file:?}");
     let events = fixture
         .run_args(&["event", "list", "--limit", "20"])
         .to_string();
@@ -3494,16 +3505,34 @@ fn the_persons_profile_run_keeps_their_text_as_history() {
         &json!({"summary":"By hand.","model":"synthetic","revision":revision}),
     );
     assert!(set.status.success(), "{set:?}");
-    let mut run = fixture.command();
-    as_person(&mut run).args([
-        "file",
-        "summarize",
-        "1",
-        "--model",
-        "fake",
-        "--skip-indexing",
-    ]);
-    let output = run.output().unwrap();
+    let summarize = |extra: &[&str]| {
+        let mut run = fixture.command();
+        as_person(&mut run)
+            .args([
+                "file",
+                "summarize",
+                "1",
+                "--model",
+                "fake",
+                "--skip-indexing",
+            ])
+            .args(extra);
+        run.output().unwrap()
+    };
+    // --plan lists what the run would replace and changes nothing.
+    let plan = summarize(&["--plan"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["replaces_hand_written"], json!(["summary"]), "{plan}");
+    // At a terminal the run asks first; no answer changes nothing.
+    let declined = summarize(&[]);
+    assert!(!declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stderr).contains("Replace it? [y/N]"));
+    assert_eq!(
+        fixture.run_args(&["file", "read", "1"])["annotation"]["summary"],
+        "By hand."
+    );
+    let output = summarize(&["--yes"]);
     assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
@@ -3621,16 +3650,43 @@ fn a_tag_built_plan_shows_no_target_without_content() {
 fn mcp_creates_no_database_and_no_private_store() {
     let fixture = Fixture::new();
     fs::write(fixture.path("a.txt"), "a").unwrap();
-    let refused = fixture
+    // The server starts in a folder never indexed, lists its tools, and
+    // answers every call with the refusal the person's client shows.
+    let mut server = fixture
         .command()
-        .arg("mcp")
-        .stdin(Stdio::null())
-        .output()
+        .args(["mcp", "--allow-content"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("run `filepnt index` first"),
-        "{refused:?}"
-    );
+    {
+        let mut stdin = server.stdin.take().unwrap();
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"index","arguments":{}}}),
+        ] {
+            writeln!(stdin, "{request}").unwrap();
+        }
+    }
+    let served = server.wait_with_output().unwrap();
+    assert!(served.status.success(), "{served:?}");
+    let responses: Vec<Value> = String::from_utf8_lossy(&served.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(responses[1]["result"]["tools"].as_array().unwrap().len() > 10);
+    for call in &responses[2..4] {
+        assert_eq!(call["result"]["isError"], true, "{call}");
+        assert!(
+            call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("run `filepnt index` first"),
+            "{call}"
+        );
+    }
     assert!(!fixture.0.join("inventory.sqlite3").exists());
     fs::create_dir(fixture.path("diary")).unwrap();
     fs::create_dir(fixture.path("diary/.filepnt-private")).unwrap();

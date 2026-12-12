@@ -666,6 +666,29 @@ impl Inventory {
     }
 
     /// Merge an update into the file's annotation for this exact revision.
+    /// Which of these fields the person wrote by hand for the file's current
+    /// revision: what a profile run over them would replace.
+    pub(crate) fn hand_written(
+        &self,
+        file: i64,
+        fields: &[&'static str],
+    ) -> Result<Vec<&'static str>> {
+        let (path, metadata) = self.indexed_path(file)?;
+        let path = Path::new(&path);
+        let mut privacy = annotations::Privacy::default();
+        let store = self.store_for(&mut privacy, path)?;
+        let identity = annotations::identity(&metadata)?;
+        let revision = fs_scope::revision(&self.root, path)?;
+        Ok(match store.get(&identity)? {
+            Some((stored, data)) if stored == revision => fields
+                .iter()
+                .copied()
+                .filter(|field| annotations::by_person(&data, field))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
     pub(crate) fn merge_annotation(
         &self,
         file: i64,
@@ -761,6 +784,11 @@ impl Inventory {
                 .iter()
                 .any(|(field, set)| *set && annotations::by_person(&data, field))
             {
+                if actor == "cli:script" {
+                    bail!(
+                        "this file's annotation was written by the person for this revision and is kept; a script's result does not replace it. Data piped on stdin counts as a script: at a terminal, give it with `--file PATH` instead"
+                    );
+                }
                 bail!(
                     "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
                 );

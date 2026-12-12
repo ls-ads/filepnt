@@ -814,6 +814,9 @@ fn common(
 pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) -> Result<Value> {
     let arguments = &params["arguments"];
     let name = params["name"].as_str().unwrap_or_default();
+    if let Some(refusal) = inventory.refusal {
+        bail!("{refusal}");
+    }
     let mut needed: Vec<&str> = required_power(name, arguments).into_iter().collect();
     if name == "read_file" && arguments["image"] == true {
         needed.push("--allow-vision");

@@ -4,13 +4,15 @@ Filepnt keeps a local inventory of a folder and serves it to agents over MCP. Th
 
 ## Who counts as the person
 
-The command line records its actor as `cli:terminal` when standard input or standard error is a terminal. Otherwise it records `cli:script`. A script is guarded like an agent:
+The command line records its actor as `cli:terminal` when standard input is a terminal, the same rule as the other datapnt tools. Otherwise it records `cli:script`. A script is guarded like an agent:
 
 - It cannot replace an annotation field the person wrote by hand.
 - What it writes is not the person's.
 - It does not label the person's hand-written tags.
 
-A pseudo-terminal passes for a terminal. Anything that runs filepnt inside one counts as the person.
+Data piped on stdin therefore counts as a script. Every command that reads JSON on stdin also takes it with `--file PATH`, so the person at a terminal can give it without a pipe. A pseudo-terminal passes for a terminal: anything that runs filepnt inside one counts as the person.
+
+When the person runs a model over a field they wrote by hand, their text is kept as history. At a terminal the run lists those fields and asks first, unless `--yes`; `--plan` lists them and changes nothing.
 
 An annotation field with no recorded author was written before authors were kept. It counts as the person's until the person replaces it.
 
@@ -39,7 +41,7 @@ Files larger than 4 MiB are not read by the scan. Neither are files that only an
 - it does not move an old model registry into `config.ini`;
 - it creates no annotation store inside a private folder.
 
-Each of these is refused with the command the person should run. The server writes only its own bookkeeping and the results of the write tools it was granted.
+The server still starts in such a folder, so the person's client can show why: it lists its tools, and every call answers with the command the person should run, such as "run `filepnt index` first". The server writes only its own bookkeeping and the results of the write tools it was granted.
 
 ## The test seam
 
