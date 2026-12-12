@@ -326,6 +326,13 @@ fn without_content(value: &mut Value) {
                     });
                 }
             }
+            // An annotation's history is the person's earlier text: without
+            // content only its length shows, and not who wrote which field.
+            if let Some(Value::Array(history)) = object.get("history") {
+                let count = history.len();
+                object.insert("history".into(), json!(count));
+            }
+            object.remove("authors");
             // Embedded tags are written by people into the file: content.
             if let Some(Value::Object(format)) = object.get_mut("format") {
                 format.retain(|key, _| !FORMAT_CONTENT_FIELDS.contains(&key.as_str()));
@@ -334,6 +341,36 @@ fn without_content(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(without_content),
         _ => {}
+    }
+}
+
+/// Strip the paths of tag-built plans from a plan answer or a page of events.
+fn withhold_tag_paths(result: &mut Value, tagged: &std::collections::HashSet<i64>) {
+    let in_plan = |state: &Value| {
+        state["plan_id"]
+            .as_i64()
+            .is_some_and(|id| tagged.contains(&id))
+    };
+    if in_plan(result) {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("items".into(), json!([]));
+            object.remove("next_after");
+        }
+        return;
+    }
+    for event in result["items"].as_array_mut().into_iter().flatten() {
+        if !(in_plan(&event["before"]) || in_plan(&event["after"])) {
+            continue;
+        }
+        if let Some(object) = event.as_object_mut() {
+            object.remove("path");
+            for side in ["before", "after"] {
+                if let Some(Value::Object(state)) = object.get_mut(side) {
+                    state.remove("path");
+                    state.remove("target");
+                }
+            }
+        }
     }
 }
 
@@ -811,18 +848,15 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         inventory.begin_write(message.as_deref())?;
     }
     let mut result = dispatch_call(inventory, name, &arguments)?;
-    // A plan the person built from embedded tags keeps its targets from an
-    // agent without content: they spell out those tags (convention 8.2).
-    if name == "show_plan"
-        && !p.content
-        && result["scheme"]["preset"]
-            .as_str()
-            .is_some_and(organize::uses_embedded_tags)
-        && let Some(items) = result["items"].as_array_mut()
+    // Paths a plan built from embedded tags spell out those tags: without
+    // content its answers give counts only and its events no paths (ORG-003).
+    if !p.content
+        && matches!(
+            name,
+            "show_plan" | "apply_plan" | "revert_plan" | "plan_organization" | "list_events"
+        )
     {
-        for item in items.iter_mut().filter_map(Value::as_object_mut) {
-            item.remove("target");
-        }
+        withhold_tag_paths(&mut result, &inventory.tag_plans()?);
     }
     crate::paging::check_page(name, had_cursor, &result)?;
     // A private item stays id and status only (convention 13.11).

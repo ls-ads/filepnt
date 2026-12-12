@@ -188,10 +188,13 @@ impl Inventory {
             bail!("database must be a regular file");
         }
 
-        let existed = database.exists();
+        // An agent's start creates no inventory (MCP-002).
+        if !upgrade && !database.exists() {
+            bail!("there is no inventory here yet; run `filepnt index` first");
+        }
         let db = Connection::open(&database)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        if !upgrade && existed && crate::annotations::needs_upgrade(&db)? {
+        if !upgrade && crate::annotations::needs_upgrade(&db)? {
             bail!(
                 "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first"
             );
@@ -218,7 +221,10 @@ impl Inventory {
              END;",
         )?;
         db.execute_batch(crate::annotations::STORE_SCHEMA)?;
-        crate::annotations::migrate(&db)?;
+        // Only the CLI migrates (MCP-002); an agent's open found nothing to do.
+        if upgrade {
+            crate::annotations::migrate(&db)?;
+        }
         let root_key = path_key(&root);
         Ok(Self {
             db,
@@ -461,6 +467,13 @@ impl Inventory {
             let mut detected = tx.prepare(
                 "SELECT EXISTS(SELECT 1 FROM detected_sensitive WHERE root=?1 AND native_path=?2)",
             )?;
+            let mut checked =
+                tx.prepare("SELECT stamp FROM content_checked WHERE root=?1 AND native_path=?2")?;
+            let mut check = tx.prepare(
+                "INSERT OR REPLACE INTO content_checked(root,native_path,stamp) VALUES (?1,?2,?3)",
+            )?;
+            let mut detect =
+                tx.prepare("INSERT OR IGNORE INTO detected_sensitive VALUES (?1,?2)")?;
             let mut prior_sensitive = tx.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE root=?1
                 AND json_extract(metadata,'$.platform.identity')=?2 AND json_extract(metadata,'$.sensitive')=1)")?;
             let walker = WalkDir::new(&self.root)
@@ -521,6 +534,29 @@ impl Inventory {
                     };
                 let modified = timestamp(metadata.modified());
                 let created = timestamp(metadata.created());
+                // Look for secrets now, in what a built-in reader handles, so
+                // the flag exists before an agent sees the file (SAFE-008).
+                // A file read before in the same state is not read again.
+                let sensitive = if sensitive.is_none()
+                    && metadata.len() <= crate::content::SCAN_DETECT_BYTES
+                    && privacy.file_root(path)?.is_none()
+                {
+                    let stamp = format!("{}:{modified:?}:{created:?}", metadata.len());
+                    let seen = checked
+                        .query_row(params![self.root_key, key], |r| r.get::<_, String>(0))
+                        .optional()?;
+                    if seen.as_deref() == Some(stamp.as_str()) {
+                        None
+                    } else if crate::content::holds_secret(&self.root, relative) {
+                        detect.execute(params![self.root_key, key])?;
+                        Some("detected_content")
+                    } else {
+                        check.execute(params![self.root_key, key, stamp])?;
+                        None
+                    }
+                } else {
+                    sensitive
+                };
                 let modified_date = modified
                     .as_deref()
                     .and_then(|value| value.parse::<i128>().ok())
@@ -1030,7 +1066,10 @@ impl Record {
     fn default_view(&self, vocabulary: &HashMap<String, String>) -> Value {
         let annotation = match self.status() {
             "current" => json!({"status":"current","data":self.current(vocabulary)}),
-            "stale" => json!({"status":"stale"}),
+            // A stale annotation still holds the person's text and its
+            // history, for them to read; an agent needs content to see it.
+            "stale" => json!({"status":"stale","data":self.annotation.as_ref()
+                .map(|data| public_view(data, vocabulary))}),
             _ => Value::Null,
         };
         json!({"file_id":self.id,"path":self.path,"metadata":self.metadata,"annotation":annotation})

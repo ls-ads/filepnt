@@ -122,6 +122,12 @@ pub(crate) fn private_store(private_root: &Path) -> Result<Connection> {
         bail!("private marker must be a regular directory");
     }
     let path = marker.join(PRIVATE_STORE);
+    // An agent creates nothing inside a private folder (MCP-002).
+    if crate::folders::is_read_only() && !path.exists() {
+        bail!(
+            "a private folder's annotation store is made only from the command line; run `filepnt file annotate` on it there first"
+        );
+    }
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
         && (!metadata.is_file() || policy::linked(&metadata))
     {
@@ -171,46 +177,70 @@ pub(crate) const FIELDS: [&str; 4] = ["summary", "tags", "sexual_content", "priv
 /// Most earlier revisions of the person's own text an annotation keeps.
 const HISTORY: usize = 8;
 
+/// Whether an actor is the person: at a terminal, or `cli` as records from
+/// before the terminal/script split name them. A script (`cli:script`) and an
+/// agent (`mcp:*`) are guarded alike.
+pub(crate) fn is_person(actor: &str) -> bool {
+    matches!(actor, "cli:terminal" | "cli")
+}
+
 fn written_by_person(author: &Value) -> bool {
-    author["actor"] == "cli"
+    // No recorded actor: written before authors were kept. Fail closed.
+    let Some(actor) = author["actor"].as_str() else {
+        return true;
+    };
+    is_person(actor)
         && author["profile"]
             .as_str()
             .is_none_or(|profile| profile == crate::models::CALLER)
 }
 
-/// Whether the person wrote this field by hand. Records from before
-/// per-field authors fall back to the record's own actor and profile.
+/// Whether the person wrote this field by hand. A field with no recorded
+/// author is the person's until the person replaces it.
 pub(crate) fn by_person(data: &Value, field: &str) -> bool {
     if data.get(field).is_none_or(Value::is_null) {
         return false;
     }
-    match data["authors"].get(field) {
+    match data.get("authors").and_then(|authors| authors.get(field)) {
         Some(author) => written_by_person(author),
-        None => data.get("authors").is_none() && written_by_person(data),
+        None => true,
     }
 }
 
-/// Note who wrote each field just written, keeping earlier authors of the rest.
+/// Note who wrote each field just written. Fields written before authors
+/// were kept get no author, so they stay the person's (fail closed).
 pub(crate) fn record_authors(
     fields: &mut serde_json::Map<String, Value>,
     written: &[&str],
     author: &Value,
 ) {
-    let legacy = json!({"actor":fields.get("actor"),"profile":fields.get("profile"),
-        "model":fields.get("model")});
-    let had_authors = fields.contains_key("authors");
     let mut authors = fields
         .remove("authors")
         .and_then(|authors| authors.as_object().cloned())
         .unwrap_or_default();
-    for field in FIELDS {
-        if written.contains(&field) {
-            authors.insert(field.into(), author.clone());
-        } else if !had_authors && fields.get(field).is_some_and(|value| !value.is_null()) {
-            authors.insert(field.into(), legacy.clone());
-        }
+    for field in written {
+        authors.insert((*field).into(), author.clone());
     }
     fields.insert("authors".into(), Value::Object(authors));
+}
+
+/// Keep the person's text for these fields as the newest history entry, so
+/// whatever replaces it does not erase it.
+pub(crate) fn keep_history(data: &mut Value, fields: &[&str]) {
+    let kept: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter(|field| by_person(data, field))
+        .map(|field| ((*field).to_owned(), data[*field].clone()))
+        .collect();
+    if kept.is_empty() {
+        return;
+    }
+    let mut entry = Value::Object(kept);
+    entry["recorded_for"] = data["observed"].clone();
+    let mut history: Vec<Value> = data["history"].as_array().cloned().unwrap_or_default();
+    history.insert(0, entry);
+    history.truncate(HISTORY);
+    data["history"] = json!(history);
 }
 
 /// A fresh record for a new revision, keeping as history what the person

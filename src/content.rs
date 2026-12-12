@@ -67,6 +67,31 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 ).expect("valid secret patterns")
 });
 
+/// Largest file a scan reads to look for secrets (SAFE-008).
+pub(crate) const SCAN_DETECT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether a file a built-in reader handles holds a secret. A scan asks this
+/// so the flag exists before any agent sees the file (SAFE-008). Files the
+/// built-in readers do not handle, larger files and unreadable ones are left
+/// to the read-time check.
+pub(crate) fn holds_secret(root: &Path, relative: &Path) -> bool {
+    let extension = extension(relative);
+    if matches!(
+        extension.as_str(),
+        "pdf" | "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp"
+    ) {
+        return false;
+    }
+    let Ok(Some((data, _))) = fs_scope::read_with_revision(root, relative, SCAN_DETECT_BYTES)
+    else {
+        return false;
+    };
+    match extract(&data, &extension) {
+        Ok(text) => SECRET.is_match(&text),
+        Err(error) => error.to_string() == "archive contains a known sensitive path",
+    }
+}
+
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|part| part.to_str())
@@ -604,14 +629,20 @@ impl Inventory {
     }
 
     fn flag_sensitive(&self, file: i64, path: &Path) -> Result<Value> {
-        // Only the fact is kept: the file is withheld from now on, and the
-        // next scan flags it as a marked file is flagged (format withheld, no
-        // event of its own). Until then an agent's view does not change, so
-        // its own batch cannot tell detection from a marker (convention 8.2a).
-        self.db.execute(
+        // A file that changed since the scan and is found sensitive while
+        // read is flagged at once, for everyone, as a marked file is: format
+        // withheld, no event of its own, and the same answer (SAFE-008).
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO detected_sensitive VALUES (?1,?2)",
             params![self.root_key, path_key(path)],
         )?;
+        tx.execute(
+            "UPDATE files SET metadata=json_set(metadata,'$.sensitive',json('true'),
+             '$.sensitivity_reason','detected_content','$.format',NULL) WHERE id=?1",
+            [file],
+        )?;
+        tx.commit()?;
         Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}))
     }
 
@@ -704,7 +735,22 @@ impl Inventory {
         }
         // What the person wrote by hand is theirs, field by field: an agent's
         // result never replaces it (convention 13.8, section 9).
-        if actor.starts_with("mcp:") {
+        let touched_fields: Vec<&str> = [
+            ("summary", update.summary.is_some()),
+            ("tags", update.tags.is_some()),
+            ("sexual_content", update.sexual_content.is_some()),
+            ("private_info", update.private_info.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(field, _)| field)
+        .collect();
+        let replaced: Vec<&str> = touched_fields
+            .iter()
+            .copied()
+            .filter(|field| annotations::by_person(&data, field))
+            .collect();
+        if !annotations::is_person(actor) {
             let touched = [
                 ("summary", update.summary.is_some()),
                 ("tags", update.tags.is_some()),
@@ -719,6 +765,11 @@ impl Inventory {
                     "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
                 );
             }
+        }
+        // The person replacing their own hand-written text with a profile's
+        // result keeps it as history first (convention 13.8).
+        if profile != crate::models::CALLER {
+            annotations::keep_history(&mut data, &replaced);
         }
         annotations::normalize(&mut data);
         let fields = data
@@ -763,8 +814,12 @@ impl Inventory {
             return Ok(json!({"status":"recorded","file_id":file}));
         }
         let vocabulary = store.vocabulary()?;
-        Ok(json!({"status":"recorded","file_id":file,
-            "annotation":annotations::public_view(&data, &vocabulary)}))
+        let mut result = json!({"status":"recorded","file_id":file,
+            "annotation":annotations::public_view(&data, &vocabulary)});
+        if profile != crate::models::CALLER && !replaced.is_empty() {
+            result["replaced_hand_written"] = json!(replaced);
+        }
+        Ok(result)
     }
 }
 

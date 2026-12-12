@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS detected_sensitive (
     native_path BLOB NOT NULL,
     PRIMARY KEY (root, native_path)
 ) WITHOUT ROWID;
+-- Files a scan has read for secrets, by the state it read (SAFE-008).
+CREATE TABLE IF NOT EXISTS content_checked (
+    root BLOB NOT NULL,
+    native_path BLOB NOT NULL,
+    stamp TEXT NOT NULL,
+    PRIMARY KEY (root, native_path)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     root BLOB NOT NULL,

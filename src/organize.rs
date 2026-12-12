@@ -53,6 +53,33 @@ pub(crate) fn uses_embedded_tags(scheme: &str) -> bool {
         .any(|(name, kind, _)| *name == scheme && matches!(*kind, "image" | "audio"))
 }
 
+impl Inventory {
+    /// Plans whose paths come from embedded tags: those built with such a
+    /// scheme, and the reversals of them (ORG-003).
+    pub(crate) fn tag_plans(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, scheme FROM plans WHERE root=?1 ORDER BY id")?;
+        let rows = statement
+            .query_map([&self.root_key], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut tagged = std::collections::HashSet::new();
+        for (id, scheme) in rows {
+            let scheme: Value = serde_json::from_str(&scheme).unwrap_or_default();
+            let from_tags = scheme["preset"].as_str().is_some_and(uses_embedded_tags)
+                || scheme["undo"]
+                    .as_i64()
+                    .is_some_and(|original| tagged.contains(&original));
+            if from_tags {
+                tagged.insert(id);
+            }
+        }
+        Ok(tagged)
+    }
+}
+
 pub fn schemes() -> Value {
     json!(
         SCHEMES

@@ -306,15 +306,49 @@ fn cells(view: usize, row: &Value) -> Vec<String> {
 
 fn detail(view: usize, row: &Value) -> String {
     match view {
-        1 => format!(
-            "{} bytes · {} · annotation {}",
-            text(&row["metadata"]["bytes"]),
-            text(&row["path"]),
-            row["annotation"]["status"].as_str().unwrap_or("none")
-        ),
+        1 => annotation_detail(row),
         2 => format!("plan {} · scheme {}", text(&row["plan_id"]), row["scheme"]),
         _ => format!("run {} · {}", text(&row["run_id"]), row["after"]),
     }
+}
+
+/// A file's detail: its annotation, whether it is stale, and the person's
+/// earlier text kept as history. Tab focuses the pane to scroll it.
+fn annotation_detail(row: &Value) -> String {
+    let annotation = &row["annotation"];
+    let status = annotation["status"].as_str().unwrap_or("none");
+    let mut lines = vec![format!(
+        "{} bytes · {} · annotation {status}",
+        text(&row["metadata"]["bytes"]),
+        text(&row["path"]),
+    )];
+    if status == "stale" {
+        lines.push("stale: the file changed since this annotation was written".into());
+    }
+    let data = &annotation["data"];
+    let fields = |lines: &mut Vec<String>, data: &Value, indent: &str| {
+        if let Some(summary) = data["summary"].as_str() {
+            lines.push(format!("{indent}summary: {summary}"));
+        }
+        if let Some(tags) = data["tags"].as_array() {
+            let tags: Vec<String> = tags.iter().map(text).collect();
+            lines.push(format!("{indent}tags: {}", tags.join(", ")));
+        }
+        for flag in ["sexual_content", "private_info"] {
+            if let Some(value) = data[flag].as_bool() {
+                lines.push(format!("{indent}{}: {value}", flag.replace('_', " ")));
+            }
+        }
+    };
+    fields(&mut lines, data, "");
+    if let Some(history) = data["history"].as_array().filter(|h| !h.is_empty()) {
+        lines.push(format!("history ({}), newest first:", history.len()));
+        for (index, entry) in history.iter().enumerate() {
+            lines.push(format!("  {}.", index + 1));
+            fields(&mut lines, entry, "    ");
+        }
+    }
+    lines.join("\n")
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -588,6 +622,24 @@ mod tests {
         assert_eq!(state.press(control('u')), Some(Action::HalfUp));
         assert_eq!(state.press(control('l')), Some(Action::Refresh));
         assert_eq!(state.press(control('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn file_detail_shows_staleness_and_history() {
+        let row = json!({"file_id":1,"path":"note.txt","metadata":{"bytes":12},
+            "annotation":{"status":"stale","data":{"summary":"Now.",
+                "history":[{"summary":"By hand.","tags":["mine"]}]}}});
+        let shown = detail(1, &row);
+        for expected in [
+            "annotation stale",
+            "stale: the file changed",
+            "summary: Now.",
+            "history (1)",
+            "summary: By hand.",
+            "tags: mine",
+        ] {
+            assert!(shown.contains(expected), "{expected} missing from {shown}");
+        }
     }
 
     #[test]

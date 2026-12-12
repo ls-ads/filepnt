@@ -1224,6 +1224,7 @@ fn run() -> Result<()> {
     } else {
         inventory::Inventory::open(&db, &root)?
     };
+    let actor = command_line_actor();
     let private_root = policy::private_root(inventory.root())?;
     if let Some(path) = &args.adapters {
         policy::check_config_path(path)?;
@@ -1248,7 +1249,7 @@ fn run() -> Result<()> {
         Command::Folder {
             action: FolderAction::Public { .. },
         } => annotations::make_public(&inventory)?,
-        Command::Index { recursive, .. } => inventory.scan_with_scope("cli", recursive)?,
+        Command::Index { recursive, .. } => inventory.scan_with_scope(&actor, recursive)?,
         Command::RunIndex { run_id, .. } => inventory.run_index(run_id)?,
         Command::RunStatus { run_id, .. } => inventory.run_status(run_id)?,
         Command::Files {
@@ -1281,20 +1282,20 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        Command::StartIndex { recursive, .. } => inventory.start_index("cli", recursive)?,
-        Command::Annotate { batch, .. } => tasks::run_batch(&mut inventory, batch, "cli")?,
+        Command::StartIndex { recursive, .. } => inventory.start_index(&actor, recursive)?,
+        Command::Annotate { batch, .. } => tasks::run_batch(&mut inventory, batch, &actor)?,
         Command::History { after, limit, .. } => inventory.history(after, limit)?,
         Command::EnvNames { path, .. } => policy::env_names(inventory.root(), &path)?,
         Command::Plans { after, limit, .. } => inventory.plans(after, limit)?,
-        Command::Plan { scheme, order, .. } => inventory.plan(&scheme, order.as_deref(), "cli")?,
+        Command::Plan { scheme, order, .. } => inventory.plan(&scheme, order.as_deref(), &actor)?,
         Command::ShowPlan {
             plan_id,
             after,
             limit,
             ..
         } => inventory.show_plan_page(plan_id, after, limit)?,
-        Command::Apply { plan_id, .. } => inventory.apply(plan_id, "cli")?,
-        Command::Undo { plan_id, .. } => inventory.undo(plan_id, "cli")?,
+        Command::Apply { plan_id, .. } => inventory.apply(plan_id, &actor)?,
+        Command::Undo { plan_id, .. } => inventory.undo(plan_id, &actor)?,
         Command::Read {
             file_id,
             offset,
@@ -1310,46 +1311,46 @@ fn run() -> Result<()> {
                     expect_version,
                     ..
                 },
-        } => inventory.annotate_file(file_id, read_json()?, "cli", expect_version)?,
+        } => inventory.annotate_file(file_id, read_json()?, &actor, expect_version)?,
         Command::Summarize { options, .. } => tasks::run(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Summarize),
             options,
-            "cli",
+            &actor,
         )?,
         Command::Tag { options, .. } => tasks::run(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Tag),
             options,
-            "cli",
+            &actor,
         )?,
         Command::Classify { options, .. } => tasks::run(
             &mut inventory,
             file_target.context("select a task file")?,
             tasks::Tasks::one(tasks::Task::Classify),
             options,
-            "cli",
+            &actor,
         )?,
         Command::SaveTask { task, .. } if task == "standardize_tags" => {
-            standardize::submit(&inventory, read_json()?, "cli")?
+            standardize::submit(&inventory, read_json()?, &actor)?
         }
         Command::SaveTask { task, .. } => {
             let id = file_target
                 .context("select a task file")?
                 .resolve(&inventory)?;
-            tasks::submit(&inventory, id, task.parse()?, read_json()?, "cli")?
+            tasks::submit(&inventory, id, task.parse()?, read_json()?, &actor)?
         }
         Command::StandardizeTags {
             model,
             budget_tokens,
             ..
-        } => standardize::run(&inventory, &model, budget_tokens, "cli")?,
+        } => standardize::run(&inventory, &model, budget_tokens, &actor)?,
         Command::Job { action } => match action {
-            JobAction::Add { minutes, .. } => inventory.install(minutes, "cli")?,
+            JobAction::Add { minutes, .. } => inventory.install(minutes, &actor)?,
             JobAction::List { .. } => inventory.jobs()?,
-            JobAction::Remove { job_id, .. } => inventory.uninstall(&job_id, "cli")?,
+            JobAction::Remove { job_id, .. } => inventory.uninstall(&job_id, &actor)?,
             JobAction::Run { job_id, .. } => inventory.run_job(&job_id)?,
         },
         Command::RunJob { job_id } => inventory.run_job(&job_id)?,
@@ -1473,6 +1474,23 @@ impl Output {
             print!("{}", text::render(&result));
         }
         Ok(())
+    }
+}
+
+/// Who runs a command from the command line, as the family records it: the
+/// person at a terminal (`cli:terminal`) or a script (`cli:script`), which is
+/// guarded like an agent. A command that reads JSON on stdin is still the
+/// person's when its errors go to a terminal.
+fn command_line_actor() -> String {
+    use std::io::IsTerminal;
+    #[cfg(all(feature = "test-trust", debug_assertions))]
+    if std::env::var_os("FILEPNT_TEST_TERMINAL").is_some() {
+        return "cli:terminal".into();
+    }
+    if std::io::stdin().is_terminal() || std::io::stderr().is_terminal() {
+        "cli:terminal".into()
+    } else {
+        "cli:script".into()
     }
 }
 

@@ -47,10 +47,16 @@ struct Mapping {
 struct Snapshot {
     public: BTreeSet<String>,
     private: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Tags the person wrote by hand, left out for an agent or a script.
+    held: usize,
 }
 
 impl Snapshot {
-    fn read(inventory: &Inventory) -> Result<Self> {
+    /// The inventory's current tags. For an agent or a script (`guarded`),
+    /// a tag the person wrote by hand is left out: labelling it would change
+    /// the person's field (convention 13.8).
+    fn read(inventory: &Inventory, guarded: bool) -> Result<Self> {
+        let mut hand_written = BTreeSet::new();
         let mut privacy = Privacy::default();
         let mut statement = inventory.db.prepare(
             "SELECT path, metadata FROM files WHERE root=?1
@@ -90,12 +96,23 @@ impl Snapshot {
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(str::to_owned);
+            if guarded && annotations::by_person(&data, "tags") {
+                hand_written.extend(tags);
+                continue;
+            }
             match private_root {
                 None => public.extend(tags),
                 Some(root) => private.entry(root).or_default().extend(tags),
             }
         }
-        Ok(Self { public, private })
+        for tags in std::iter::once(&mut public).chain(private.values_mut()) {
+            tags.retain(|tag| !hand_written.contains(tag));
+        }
+        Ok(Self {
+            public,
+            private,
+            held: hand_written.len(),
+        })
     }
 }
 
@@ -242,7 +259,7 @@ pub(crate) fn run(
     actor: &str,
 ) -> Result<Value> {
     crate::tasks::check_budget(budget_tokens)?;
-    let snapshot = Snapshot::read(inventory)?;
+    let snapshot = Snapshot::read(inventory, !annotations::is_person(actor))?;
     let public_vocabulary = Store::Main(&inventory.db).vocabulary()?;
     if model == models::CALLER {
         let pending = pending(&snapshot.public, &[&public_vocabulary]);
@@ -250,14 +267,15 @@ pub(crate) fn run(
         if pending.is_empty() {
             return Ok(
                 json!({"status":"current","labels":labels(&[&public_vocabulary]).len(),
-                "private_tags_skipped":private_skipped}),
+                "private_tags_skipped":private_skipped,"hand_written_tags_kept":snapshot.held}),
             );
         }
         let batch = Batch::next(&pending, &labels(&[&public_vocabulary]));
         let (instruction, schema) = prompt();
         return Ok(json!({"status":"prepared","revision":batch.revision(),
             "prompt":instruction,"context":batch.context(),"output_schema":schema,
-            "remaining":batch.remaining,"private_tags_skipped":private_skipped}));
+            "remaining":batch.remaining,"private_tags_skipped":private_skipped,
+            "hand_written_tags_kept":snapshot.held}));
     }
     let profile = models::select(model, false)?;
     let private_model = models::select(model, true).is_ok();
@@ -313,7 +331,7 @@ pub(crate) fn submit(inventory: &Inventory, submission: Submission, actor: &str)
         "model must name the model that produced the mapping, in at most 128 bytes"
     );
     let _lock = inventory.writer_lock()?;
-    let snapshot = Snapshot::read(inventory)?;
+    let snapshot = Snapshot::read(inventory, !annotations::is_person(actor))?;
     let vocabulary = Store::Main(&inventory.db).vocabulary()?;
     let pending = pending(&snapshot.public, &[&vocabulary]);
     let batch = Batch::next(&pending, &labels(&[&vocabulary]));
