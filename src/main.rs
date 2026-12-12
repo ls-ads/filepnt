@@ -357,7 +357,7 @@ enum Command {
         #[command(subcommand)]
         action: JobAction,
     },
-    /// Print the setup that registers filepnt's MCP server with a client; nothing is changed.
+    /// Print the setup that registers filepnt's MCP server with a client; with --run, perform it.
     Install {
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(INSTALL_TARGETS))]
         client: String,
@@ -365,6 +365,10 @@ enum Command {
         target: Target,
         #[command(flatten)]
         powers: Powers,
+        /// Perform the registration instead of printing it: set the folder's allowance
+        /// (typed confirmation), then add the server to the client's configuration.
+        #[arg(long)]
+        run: bool,
     },
     /// Execute an installed job (kept for jobs installed before `job run`).
     #[command(hide = true)]
@@ -808,7 +812,7 @@ fn command_scope(
     ))
 }
 
-/// Client setup for `filepnt install` (convention 4): printed, never performed.
+/// Client setup for `filepnt install` (convention 4); `install_run` performs it.
 fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_json::Value> {
     let root = root.canonicalize().context("resolve the folder to serve")?;
     let root = root
@@ -862,6 +866,102 @@ fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_js
             INSTALL_TARGETS.join(", ")
         ),
     })
+}
+
+/// Perform what `install` prints (convention 4, `--run`): say what will
+/// change, set the allowance (typed confirmation), then register the server.
+fn install_run(
+    client: &str,
+    root: &Path,
+    powers: Powers,
+    snippet: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let granted: Vec<String> = powers
+        .flags()
+        .iter()
+        .map(|flag| flag.trim_start_matches("--allow-").to_owned())
+        .collect();
+    let opencode = std::env::current_dir()
+        .context("find the current folder")?
+        .join("opencode.json");
+    let target = match client {
+        "mcp-opencode" => format!("the `filepnt` server in {}", opencode.display()),
+        _ => "Claude Code's `filepnt` server (`claude mcp add`)".to_owned(),
+    };
+    eprintln!(
+        "filepnt: install will set {target} to serve {}",
+        root.display()
+    );
+    if !granted.is_empty() {
+        eprintln!(
+            "filepnt: and allow {} for that folder in your per-user configuration",
+            granted.join(", ")
+        );
+    }
+    let allowance = if granted.is_empty() {
+        serde_json::Value::Null
+    } else {
+        config::set_folder(root, &granted)?
+    };
+    match client {
+        "mcp-opencode" => {
+            let mut document: serde_json::Value = match fs::read_to_string(&opencode) {
+                Ok(text) => serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "{} is not plain JSON; merge the printed setup by hand",
+                        opencode.display()
+                    )
+                })?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    serde_json::json!({"$schema": "https://opencode.ai/config.json"})
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", opencode.display()));
+                }
+            };
+            let entry = snippet["config"]["mcp"]["filepnt"].clone();
+            let object = document
+                .as_object_mut()
+                .with_context(|| format!("{} is not a JSON object", opencode.display()))?;
+            let servers = object
+                .entry("mcp")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .with_context(|| format!("`mcp` in {} is not an object", opencode.display()))?;
+            let replaced = servers.insert("filepnt".to_owned(), entry).is_some();
+            let text = serde_json::to_string_pretty(&document)? + "\n";
+            let temporary = opencode.with_extension("json.filepnt-tmp");
+            fs::write(&temporary, text)
+                .with_context(|| format!("write {}", temporary.display()))?;
+            fs::rename(&temporary, &opencode)
+                .with_context(|| format!("replace {}", opencode.display()))?;
+            Ok(serde_json::json!({
+                "status": if replaced { "replaced" } else { "added" },
+                "file": opencode,
+                "allowance": allowance,
+            }))
+        }
+        _ => {
+            let command: Vec<String> = serde_json::from_value(snippet["command"].clone())?;
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        anyhow::anyhow!(
+                            "`claude` was not found on PATH; run the command `filepnt install mcp-claude-code` prints yourself"
+                        )
+                    } else {
+                        anyhow::Error::new(error).context("run claude mcp add")
+                    }
+                })?;
+            ensure!(status.success(), "`claude mcp add` failed ({status})");
+            Ok(
+                serde_json::json!({"status": "added", "client": "claude-code", "allowance": allowance}),
+            )
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -1005,15 +1105,20 @@ fn run() -> Result<()> {
             client,
             target,
             powers,
-        } => Some(install_snippet(
-            client,
-            &target
+            run,
+        } => {
+            let root = target
                 .directory
                 .clone()
                 .or(args.root.clone())
-                .context("name the folder the MCP server should serve")?,
-            *powers,
-        )?),
+                .context("name the folder the MCP server should serve")?;
+            let snippet = install_snippet(client, &root, *powers)?;
+            Some(if *run {
+                install_run(client, &root, *powers, snippet)?
+            } else {
+                snippet
+            })
+        }
         Command::Config {
             action: ConfigAction::Check { name },
             ..
