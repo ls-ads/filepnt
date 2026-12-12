@@ -254,7 +254,10 @@ impl App {
     }
 }
 
-/// The Activity view's actor column: the longest actor, 5 to 24 wide.
+/// The longest actor: `mcp:` and a client name of at most 64 characters.
+const LONGEST_ACTOR: usize = 4 + 64;
+
+/// The Activity view's actor column: the longest actor shown, whole.
 fn actor_width(rows: &[Value]) -> u16 {
     let longest = rows
         .iter()
@@ -262,7 +265,7 @@ fn actor_width(rows: &[Value]) -> u16 {
         .map(|actor| actor.chars().count())
         .max()
         .unwrap_or(0);
-    u16::try_from(longest.clamp(5, 24)).unwrap_or(24)
+    u16::try_from(longest.clamp(5, LONGEST_ACTOR)).unwrap_or(5)
 }
 
 /// Columns of a view and the text of a row in them.
@@ -746,8 +749,12 @@ mod tests {
     }
 
     fn screen(app: &mut App) -> String {
+        screen_sized(app, 100, 20)
+    }
+
+    fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
         let theme = Theme::catppuccin_mocha();
-        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app, &theme)).unwrap();
         terminal
             .backend()
@@ -776,6 +783,22 @@ mod tests {
         }
         // The detail pane names the selected event's run.
         assert!(detail(0, &app.rows[0]).starts_with("run "));
+        drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An MCP actor is `mcp:` and a client name of up to 64 characters; the
+    /// Activity view shows the longest whole.
+    #[test]
+    fn the_longest_mcp_actor_is_shown_whole() {
+        let (dir, mut inventory) = sample_inventory();
+        let longest = format!("mcp:{}", "c".repeat(64));
+        std::fs::write(dir.join("root").join("c.txt"), "c").unwrap();
+        inventory.scan_with_scope(&longest, false).unwrap();
+        let mut app = App::new("sample".into(), None);
+        app.read(&inventory).unwrap();
+        let shown = screen_sized(&mut app, 200, 20);
+        assert!(shown.contains(&longest), "{shown}");
         drop(inventory);
         let _ = std::fs::remove_dir_all(dir);
     }

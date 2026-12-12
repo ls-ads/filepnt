@@ -1314,8 +1314,7 @@ fn every_call_on_an_inventory_needing_an_upgrade_gets_the_one_sentence() {
         let (failed, text) = tool_text(reply);
         assert!(failed, "{request}: {text}");
         assert_eq!(
-            text,
-            "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first",
+            text, "filepnt cannot serve this folder yet; run `filepnt index` first",
             "{request}"
         );
     }

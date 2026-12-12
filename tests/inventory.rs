@@ -2324,7 +2324,7 @@ fn earlier_config_and_data_folders_in_two_places_are_renamed_only_by_the_persons
     let served = server.wait_with_output().unwrap();
     let answer = String::from_utf8_lossy(&served.stdout);
     assert!(
-        answer.contains("config folder still has the name an earlier version gave it"),
+        answer.contains("filepnt cannot serve this folder yet; run `filepnt index` first"),
         "{answer}"
     );
     unchanged("the server renamed the person's folders");

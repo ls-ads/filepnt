@@ -307,14 +307,10 @@ impl Inventory {
         // The server still starts, on an empty in-memory inventory, and every
         // call answers with the refusal, so the person's client shows why.
         let mut refusal = None;
-        if !upgrade {
-            if !database.exists() {
-                refusal = Some("there is no inventory here yet; run `filepnt index` first");
-            } else if crate::annotations::needs_upgrade(&read_only(&database)?)? {
-                refusal = Some(
-                    "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first",
-                );
-            }
+        if !upgrade
+            && (!database.exists() || crate::annotations::needs_upgrade(&read_only(&database)?)?)
+        {
+            refusal = Some(crate::folders::RUN_INDEX_FIRST);
         }
         let db = match refusal {
             Some(_) => Connection::open_in_memory()?,
@@ -360,7 +356,7 @@ impl Inventory {
                 |row| row.get::<_, bool>(0),
             )?
         {
-            refusal = Some("there is no inventory here yet; run `filepnt index` first");
+            refusal = Some(crate::folders::RUN_INDEX_FIRST);
         }
         Ok(Self {
             db,

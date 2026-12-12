@@ -364,7 +364,8 @@ const HISTORY: usize = 8;
 /// before the terminal/script split name them. A script (`cli:script`) and an
 /// agent (`mcp:*`) are guarded alike.
 pub(crate) fn is_person(actor: &str) -> bool {
-    matches!(actor, "cli:terminal" | "cli")
+    // The viewer runs only at the person's terminal (IFACE-002).
+    matches!(actor, "cli:terminal" | "cli" | "tui")
 }
 
 fn written_by_person(author: &Value) -> bool {
@@ -703,6 +704,18 @@ pub(crate) fn make_public(inventory: &Inventory) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The person at a terminal, in the CLI or the viewer, is the person;
+    /// scripts and agents are not.
+    #[test]
+    fn the_person_is_the_terminal_and_the_viewer() {
+        for actor in ["cli:terminal", "cli", "tui"] {
+            assert!(is_person(actor), "{actor}");
+        }
+        for actor in ["cli:script", "mcp:agent", "mcp", "tui:script", ""] {
+            assert!(!is_person(actor), "{actor}");
+        }
+    }
 
     /// A reused identity does not bring an unrelated file's fields: a record
     /// under the identity counts only when its path or content agrees.

@@ -1019,7 +1019,7 @@ fn a_folders_first_index_is_the_persons_even_when_the_database_exists() {
             .args(words);
         command
     };
-    let serve = |calls: &[(&str, Value)]| -> Vec<Value> {
+    let send = |requests: &[Value]| -> Vec<Value> {
         let mut server = in_other(&["mcp"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1028,14 +1028,8 @@ fn a_folders_first_index_is_the_persons_even_when_the_database_exists() {
         {
             use std::io::Write;
             let mut stdin = server.stdin.take().unwrap();
-            for (id, (name, arguments)) in calls.iter().enumerate() {
-                writeln!(
-                    stdin,
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                        "params":{"name":name,"arguments":arguments}})
-                )
-                .unwrap();
+            for request in requests {
+                writeln!(stdin, "{request}").unwrap();
             }
         }
         let output = server.wait_with_output().unwrap();
@@ -1044,21 +1038,74 @@ fn a_folders_first_index_is_the_persons_even_when_the_database_exists() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
-    let refused = serve(&[
-        ("status", json!({})),
-        ("index", json!({})),
-        ("list_files", json!({})),
-        ("start_index", json!({})),
-    ]);
-    assert_eq!(refused.len(), 4);
-    for reply in &refused {
-        assert_eq!(reply["result"]["isError"], true, "{reply}");
-        assert!(
-            reply.to_string().contains("run `filepnt index` first"),
-            "{reply}"
+    let serve = |calls: &[(&str, Value)]| -> Vec<Value> {
+        let requests: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(id, (name, arguments))| {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}})
+            })
+            .collect();
+        send(&requests)
+    };
+    // What is on disk, but for the shared database, which other folders use.
+    let on_disk = || -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut pending = vec![fixture.0.clone()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = path.strip_prefix(&fixture.0).unwrap().display().to_string();
+                if name.starts_with("inventory.sqlite3") {
+                    continue;
+                }
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push((name, entry.metadata().unwrap().len()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = on_disk();
+    let listed = send(&[json!({"jsonrpc":"2.0","id":0,"method":"tools/list"})]);
+    let tools: Vec<String> = listed[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(tools.len() > 20, "{listed:?}");
+    // Every tool, with no arguments and with arguments it would refuse,
+    // answers the one sentence.
+    let calls: Vec<(&str, Value)> = tools
+        .iter()
+        .flat_map(|name| {
+            [
+                (name.as_str(), json!({})),
+                (name.as_str(), json!({"file_id":1,"unknown":true})),
+            ]
+        })
+        .collect();
+    let refused = serve(&calls);
+    assert_eq!(refused.len(), calls.len());
+    for (call, reply) in calls.iter().zip(&refused) {
+        assert_eq!(reply["result"]["isError"], true, "{call:?}: {reply}");
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            "filepnt cannot serve this folder yet; run `filepnt index` first",
+            "{call:?}"
         );
     }
-    // The agent's index created no inventory for the folder.
+    // Nothing changed on disk, and the database holds nothing of the folder.
+    assert_eq!(on_disk(), before, "an agent's call changed what is on disk");
+    let events = in_other(&["event", "list"]).output().unwrap();
+    let events: Value = serde_json::from_slice(&events.stdout).unwrap();
+    assert_eq!(events["items"], json!([]), "{events}");
     let status = in_other(&["status"]).output().unwrap();
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(status["last_scan"].is_null(), "{status}");

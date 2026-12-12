@@ -42,12 +42,7 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     let directory = if relocated().is_some() {
         directory
     } else {
-        settle(
-            directory,
-            Some(
-                "filepnt's config folder still has the name an earlier version gave it; run `filepnt index` at a terminal first",
-            ),
-        )?
+        settle(directory, Some(RUN_INDEX_FIRST))?
     };
     if !is_read_only() {
         fs::create_dir_all(&directory).context("create the per-user filepnt config folder")?;
@@ -119,6 +114,12 @@ pub(crate) fn is_read_only() -> bool {
 }
 
 /// Per-user data folder, honouring `FILEPNT_HOME` and environment overrides.
+/// The one sentence an agent gets wherever the person's first command must
+/// come first: a folder never indexed, an inventory or folders an earlier
+/// filepnt made (MCP-002).
+pub(crate) const RUN_INDEX_FIRST: &str =
+    "filepnt cannot serve this folder yet; run `filepnt index` first";
+
 pub(crate) fn data_dir() -> Result<PathBuf> {
     let directory = match relocated() {
         Some(home) => home,

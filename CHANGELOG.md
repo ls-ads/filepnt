@@ -8,6 +8,8 @@
 
 ### Changed
 
+- Over MCP, a folder never indexed, an inventory an earlier filepnt made, and per-user folders with an earlier name all answer one sentence: "filepnt cannot serve this folder yet; run `filepnt index` first".
+- The viewer's Activity view shows the longest actor (`mcp:` and a 64-character client name) whole.
 - A model run replaces only the person's fields it found before it sent anything: one the person writes while the model works is kept, and the run says so.
 - An agent's or a script's model run no longer sends the model a file whose fields for the task the person wrote; the refusal is decided first and recorded as an `annotated` event.
 - Without `--allow-content`, a saved result and one kept from the person's fields both answer `status: processed`; annotation events carry no actor, before or after; annotations carry no `history` or `version`; `annotate_files` over fewer than ten files gives no `tokens_used` or `changed`; `standardize_tags` gives no `hand_written_tags_kept`.
