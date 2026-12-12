@@ -2594,6 +2594,31 @@ fn an_agent_never_sees_a_key_variable_name() {
         stderr.lines().all(|line| line.starts_with("filepnt: ")),
         "{stderr}"
     );
+    // Nor does the command line name it, to a script or at a terminal.
+    for person in [false, true] {
+        let mut command = fixture.command();
+        if !person {
+            command.env_remove("FILEPNT_TEST_TERMINAL");
+        }
+        let output = command
+            .args([
+                "file",
+                "annotate",
+                "--model",
+                "keyed",
+                "--tasks",
+                "summarize",
+            ])
+            .output()
+            .unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(shown.contains("no usable key"), "{shown}");
+        assert!(!shown.contains("FILEPNT_TEST_UNSET_KEY_NAME"), "{shown}");
+    }
 }
 
 #[test]
