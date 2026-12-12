@@ -281,7 +281,8 @@ fn a_dotenv_file_reads_as_sensitive_with_no_values_on_both_faces() {
     let fixture = Fixture::new();
     fs::write(
         fixture.path(".env"),
-        "API_KEY=test-dotenv-value-one\nDATABASE_URL=test-dotenv-value-two\n",
+        // Values no secret pattern matches: the file's name alone makes it sensitive.
+        "GREETING=test-dotenv-value-one\nCOLOR=test-dotenv-value-two\n",
     )
     .unwrap();
     fixture.run("index");
