@@ -560,3 +560,33 @@ pub(crate) fn make_public(inventory: &Inventory) -> Result<Value> {
     )?;
     Ok(json!({"status":"public","annotations_moved":moved}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store from before the person's marks: its labels are no one's, so a
+    /// hand-written tag shows none, and mapping into it still works.
+    #[test]
+    fn a_store_without_the_person_table_gives_hand_written_tags_no_label() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(STORE_SCHEMA).unwrap();
+        db.execute_batch("DROP TABLE tag_vocabulary_person")
+            .unwrap();
+        db.execute(
+            "INSERT INTO tag_vocabulary(tag,label) VALUES ('beach','Shore')",
+            [],
+        )
+        .unwrap();
+        let vocabulary = Store::Main(&db).vocabulary().unwrap();
+        assert!(vocabulary.person.is_empty());
+        let by_hand = json!({"tags":["beach"],"authors":{"tags":{"actor":"cli:terminal"}}});
+        assert!(public_view(&by_hand, &vocabulary)["standardized_tags"].is_null());
+        let by_agent =
+            json!({"tags":["beach"],"authors":{"tags":{"actor":"mcp:x","profile":"caller"}}});
+        assert_eq!(
+            public_view(&by_agent, &vocabulary)["standardized_tags"],
+            json!(["Shore"])
+        );
+    }
+}

@@ -38,7 +38,7 @@ Files larger than 4 MiB are not read by the scan. Neither are files that only an
 
 ## Paths built from embedded tags
 
-Organizing photos or music can build folder names from tags inside the files: camera make and model, capture date, artist and album. Without `--allow-content`, an agent may not build such a plan, apply it or reverse it. Answers about the plan give counts only, and its events carry no paths.
+Organizing photos or music can build folder names from tags inside the files: camera make and model, capture date, artist and album. Without `--allow-content`, an agent may not build such a plan, apply it or reverse it. Answers about the plan give counts only, and its events carry no paths. If filepnt cannot tell whether a plan was built from tags, the agent's apply or reverse is refused.
 
 Known limit: once a plan like this is applied, the tags are in the file names, by the choice of whoever applied it (the person, or an agent granted content). From then on any listing shows those names, and an agent without content sees them as it sees any path.
 

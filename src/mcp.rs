@@ -382,6 +382,33 @@ fn withhold_tag_paths(result: &mut Value, tagged: &std::collections::HashSet<i64
     }
 }
 
+/// Events on annotations keep the actor's class only when it is an agent's;
+/// otherwise the actor is omitted.
+fn withhold_annotation_actors(result: &mut Value) {
+    for event in result["items"].as_array_mut().into_iter().flatten() {
+        if !matches!(
+            event["kind"].as_str(),
+            Some("annotated" | "marked_public" | "tags_standardized")
+        ) {
+            continue;
+        }
+        let class = event["actor"]
+            .as_str()
+            .and_then(|actor| actor.split(':').next())
+            .map(str::to_owned);
+        if let Some(object) = event.as_object_mut() {
+            match class.as_deref() {
+                Some("mcp") => {
+                    object.insert("actor".into(), json!("mcp"));
+                }
+                _ => {
+                    object.remove("actor");
+                }
+            }
+        }
+    }
+}
+
 /// Model profiles as an agent may see them: no endpoints, key variables or
 /// paths (convention 5.2).
 fn agent_models(list: &Value) -> Value {
@@ -837,13 +864,14 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
     }
     // Moving files into paths built from embedded tags puts those tags where
     // any listing shows them: only an agent granted content may (ORG-003).
+    // A lookup that fails refuses the call rather than letting it through.
     if !p.content
         && matches!(name, "apply_plan" | "revert_plan")
-        && arguments["plan_id"].as_i64().is_some_and(|plan| {
-            inventory
-                .tag_plans()
-                .is_ok_and(|tagged| tagged.contains(&plan))
-        })
+        && let Some(plan) = arguments["plan_id"].as_i64()
+        && inventory
+            .tag_plans()
+            .context("could not tell whether the plan was built from embedded tags; nothing moved")?
+            .contains(&plan)
     {
         needed.push("--allow-content");
     }
@@ -886,6 +914,11 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         )
     {
         withhold_tag_paths(&mut result, &inventory.tag_plans()?);
+    }
+    // Without content an annotation's event names no one but agents: the
+    // person's or a script's actor is left out (AUG-006).
+    if !p.content && name == "list_events" {
+        withhold_annotation_actors(&mut result);
     }
     crate::paging::check_page(name, had_cursor, &result)?;
     // A private item stays id and status only (convention 13.11).

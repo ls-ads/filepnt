@@ -4079,7 +4079,7 @@ fn detected_and_marked_files_look_alike_everywhere() {
     fs::write(fixture.path("plain.txt"), "nothing here").unwrap();
     let (port, _) = fake_model();
     fixture.write_config(&format!(
-        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = annotate\n",
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
         folder_key(&fixture.path(""))
     ));
     fixture.run("index");
@@ -4121,6 +4121,20 @@ fn detected_and_marked_files_look_alike_everywhere() {
         answer
     };
     assert_eq!(read(&marked), read(&detected));
+    let read_file = |entry: &Value| {
+        let response = fixture.mcp_response(
+            &["--allow-annotate", "--allow-content"],
+            "read_file",
+            json!({"file_id":entry["file_id"]}),
+        );
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        let mut answer: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        answer.as_object_mut().unwrap().remove("file_id");
+        answer
+    };
+    assert_eq!(read_file(&marked), read_file(&detected));
     // A batch skips both alike.
     let batch = agent(
         "annotate_files",
@@ -4139,4 +4153,356 @@ fn detected_and_marked_files_look_alike_everywhere() {
         .collect();
     assert_eq!(added.len(), 2, "{events}");
     assert_eq!(keys(&added[0]["after"]), keys(&added[1]["after"]));
+    // Every later event on the two files has the same shape for both:
+    // changed, moved, then gone.
+    fs::write(fixture.path("credentials.json"), "{\"a\":1}").unwrap();
+    fs::write(fixture.path("notes.txt"), "token = fixturevalue456").unwrap();
+    fixture.run("index");
+    fs::create_dir(fixture.path("moved")).unwrap();
+    for name in ["credentials.json", "notes.txt"] {
+        fs::rename(fixture.path(name), fixture.path(&format!("moved/{name}"))).unwrap();
+    }
+    fixture.run_args(&["index", "--recursive"]);
+    for name in ["credentials.json", "notes.txt"] {
+        fs::remove_file(fixture.path(&format!("moved/{name}"))).unwrap();
+    }
+    fixture.run_args(&["index", "--recursive"]);
+    let events = agent("list_events", json!({"limit":100}));
+    assert!(!events.to_string().contains("detected"), "{events}");
+    let shape = |event: &Value| -> Vec<Vec<String>> {
+        let side = |side: &Value| {
+            side.as_object()
+                .map_or(vec![], |o| o.keys().cloned().collect())
+        };
+        vec![keys(event), side(&event["before"]), side(&event["after"])]
+    };
+    let mut kinds = std::collections::BTreeSet::new();
+    for kind in ["modified", "external_move", "missing"] {
+        let of_kind: Vec<&Value> = events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == kind && !event.to_string().contains("plain.txt"))
+            .collect();
+        if of_kind.is_empty() {
+            continue;
+        }
+        assert_eq!(of_kind.len(), 2, "{kind}: {events}");
+        assert_eq!(shape(of_kind[0]), shape(of_kind[1]), "{kind}: {events}");
+        kinds.insert(kind);
+    }
+    assert_eq!(kinds.len(), 3, "{kinds:?} {events}");
+}
+
+fn wav_fixture() -> Vec<u8> {
+    let mut info = b"INFO".to_vec();
+    for (id, text) in [
+        (b"IART", b"Singer\0\0".as_slice()),
+        (b"IPRD", b"Record\0\0"),
+    ] {
+        info.extend(id);
+        info.extend((text.len() as u32).to_le_bytes());
+        info.extend(text);
+    }
+    let mut body = b"WAVE".to_vec();
+    body.extend(b"fmt ");
+    body.extend(16u32.to_le_bytes());
+    body.extend(1u16.to_le_bytes()); // PCM
+    body.extend(1u16.to_le_bytes()); // mono
+    body.extend(8000u32.to_le_bytes());
+    body.extend(16000u32.to_le_bytes());
+    body.extend(2u16.to_le_bytes());
+    body.extend(16u16.to_le_bytes());
+    body.extend(b"data");
+    body.extend(8u32.to_le_bytes());
+    body.extend([0; 8]);
+    body.extend(b"LIST");
+    body.extend((info.len() as u32).to_le_bytes());
+    body.extend(info);
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((body.len() as u32).to_le_bytes());
+    wav.extend(body);
+    wav
+}
+
+#[test]
+fn every_tag_built_plan_and_its_reversal_need_content() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("photo.tiff"), exif_fixture()).unwrap();
+    fs::write(fixture.path("song.wav"), wav_fixture()).unwrap();
+    let bare =
+        |name: &str, arguments: Value| fixture.mcp_response(&["--allow-apply"], name, arguments);
+    let full = |name: &str, arguments: Value| {
+        let response = fixture.mcp_response(&["--allow-apply", "--allow-content"], name, arguments);
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let hidden = |id: &Value, tag: &str| {
+        let shown = bare("show_plan", json!({"plan_id":id}));
+        assert!(shown["result"]["isError"].is_null(), "{shown}");
+        assert!(!shown.to_string().contains(tag), "{shown}");
+        let refused = bare("apply_plan", json!({"plan_id":id}));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused.to_string().contains("--allow-content"), "{refused}");
+    };
+    let mut date = Value::Null;
+    // photo-date last: a newer plan leaves the earlier ones stale.
+    for (scheme, tag) in [
+        ("photo-camera", "Maker"),
+        ("audio", "Singer"),
+        ("photo-date", "Maker"),
+    ] {
+        let plan = fixture.run_args(&["organization", "plan", "--scheme", scheme]);
+        assert!(plan.to_string().contains(tag), "{scheme}: {plan}");
+        hidden(&plan["plan_id"], tag);
+        if scheme == "photo-date" {
+            date = plan["plan_id"].clone();
+        }
+    }
+    assert!(fixture.path("photo.tiff").exists());
+    assert!(fixture.path("song.wav").exists());
+    // Its reversal moves files out of tag-built paths: the same holds.
+    full("apply_plan", json!({"plan_id":date}));
+    assert!(!fixture.path("photo.tiff").exists());
+    let reversal = full("revert_plan", json!({"plan_id":date}));
+    let undo = reversal["plan_id"].clone();
+    let refused = bare("revert_plan", json!({"plan_id":date}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    hidden(&undo, "Maker");
+    assert!(!fixture.path("photo.tiff").exists());
+    full("apply_plan", json!({"plan_id":undo}));
+    assert!(fixture.path("photo.tiff").exists());
+}
+
+#[test]
+fn a_failed_tag_plan_lookup_refuses_the_move() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("photo.tiff"), exif_fixture()).unwrap();
+    fs::write(fixture.path("notes.txt"), "a note").unwrap();
+    let other = fixture.run_args(&["organization", "plan", "--scheme", "documents"]);
+    let tagged = fixture.run_args(&["organization", "plan", "--scheme", "photo-camera"]);
+    // Another plan's row cannot be read, so the lookup fails.
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE plans SET scheme=X'00' WHERE id=?1",
+        [other["plan_id"].as_i64().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let refused = fixture.mcp_response(
+        &["--allow-apply"],
+        "apply_plan",
+        json!({"plan_id":tagged["plan_id"]}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(fixture.path("photo.tiff").exists(), "{refused}");
+}
+
+#[test]
+fn without_content_annotation_events_name_only_agents() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("mine.txt"), "the person's note").unwrap();
+    fs::write(fixture.path("theirs.txt"), "an agent's note").unwrap();
+    fixture.run("index");
+    let id = |name: &str| {
+        fixture.run("file list")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .unwrap()["file_id"]
+            .clone()
+    };
+    let mine = id("mine.txt").to_string();
+    let revision = fixture.run_args(&["file", "read", &mine])["revision"].clone();
+    assert!(
+        set_from(
+            &fixture,
+            true,
+            &mine,
+            &json!({"summary":"Mine.","model":"s","revision":revision})
+        )
+        .status
+        .success()
+    );
+    let theirs = id("theirs.txt");
+    let revision = fixture.run_args(&["file", "read", &theirs.to_string()])["revision"].clone();
+    fixture.mcp(
+        "submit_task",
+        json!({"file_id":theirs,"task":"summarize","revision":revision,"model":"m",
+            "result":{"summary":"Theirs."}}),
+    );
+    let events = |flags: &[&str]| {
+        let response = fixture.mcp_response(flags, "list_events", json!({"limit":100}));
+        let listed: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "annotated")
+            .map(|event| (event["path"].clone(), event.get("actor").cloned()))
+            .collect::<Vec<_>>()
+    };
+    let bare = events(&[]);
+    assert!(
+        bare.contains(&(json!("mine.txt"), None)),
+        "the person's actor shown: {bare:?}"
+    );
+    assert!(
+        bare.contains(&(json!("theirs.txt"), Some(json!("mcp")))),
+        "{bare:?}"
+    );
+    let full = events(&["--allow-content"]);
+    assert!(
+        full.contains(&(json!("mine.txt"), Some(json!("cli:terminal")))),
+        "{full:?}"
+    );
+}
+
+#[test]
+fn the_persons_batch_plan_follows_pending_and_asks_before_any_scan() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    fs::write(fixture.path("other.txt"), "another note").unwrap();
+    let (port, calls) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    fixture.run("index");
+    let id = |name: &str| {
+        fixture.run("file list")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .unwrap()["file_id"]
+            .to_string()
+    };
+    // other.txt has its summary, by hand; note.txt has only tags.
+    for (name, annotation) in [
+        ("other.txt", json!({"summary":"By hand."})),
+        ("note.txt", json!({"tags":["kept"]})),
+    ] {
+        let file = id(name);
+        let revision = fixture.run_args(&["file", "read", &file])["revision"].clone();
+        let mut annotation = annotation;
+        annotation["model"] = json!("s");
+        annotation["revision"] = revision;
+        assert!(
+            set_from(&fixture, true, &file, &annotation)
+                .status
+                .success()
+        );
+    }
+    let annotate = |extra: &[&str]| {
+        let mut run = fixture.command();
+        as_person(&mut run)
+            .args([
+                "file",
+                "annotate",
+                "--model",
+                "fake",
+                "--tasks",
+                "summarize",
+            ])
+            .args(extra);
+        run.output().unwrap()
+    };
+    let plan = |extra: &[&str]| {
+        let output = annotate(&[&["--plan"], extra].concat());
+        assert!(output.status.success(), "{output:?}");
+        let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let paths: Vec<Value> = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].clone())
+            .collect();
+        (plan, paths)
+    };
+    // With --pending only note.txt lacks a summary: nothing is replaced.
+    let (pending, paths) = plan(&["--pending"]);
+    assert_eq!(paths, vec![json!("note.txt")], "{pending}");
+    assert!(
+        pending["replaces_hand_written"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{pending}"
+    );
+    let (all, paths) = plan(&[]);
+    assert_eq!(paths, vec![json!("note.txt"), json!("other.txt")], "{all}");
+    assert_eq!(all["replaces_hand_written"][0]["path"], "other.txt");
+    // A declined run indexes nothing: it asks before any scan.
+    fs::write(fixture.path("later.txt"), "a later note").unwrap();
+    let declined = annotate(&[]);
+    assert!(!declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stderr).contains("other.txt (summary)"));
+    assert!(
+        !fixture.run("file list").to_string().contains("later.txt"),
+        "a declined run indexed"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_inventory_without_the_persons_label_table_refuses_agents() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("b.txt"), "a note").unwrap();
+    fixture.run("index");
+    let b = fixture.run("file list")["items"][0]["file_id"].to_string();
+    let revision = fixture.run_args(&["file", "read", &b])["revision"].clone();
+    assert!(
+        set_from(
+            &fixture,
+            true,
+            &b,
+            &json!({"tags":["beach"],"model":"s","revision":revision})
+        )
+        .status
+        .success()
+    );
+    let mut prepare = fixture.command();
+    let prepared = as_person(&mut prepare)
+        .args(["tag", "standardize", "--model", "caller"])
+        .output()
+        .unwrap();
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    let input = fixture.0.join("mapping.json");
+    fs::write(
+        &input,
+        json!({"revision":prepared["revision"],"model":"s","result":{"mapping":{"beach":"Shore"}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut submit = fixture.command();
+    let submitted = as_person(&mut submit)
+        .args(["task", "submit", "--task", "standardize_tags", "--file"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(submitted.status.success(), "{submitted:?}");
+    assert!(
+        fixture
+            .mcp("list_files", json!({}))
+            .to_string()
+            .contains("Shore")
+    );
+    // An inventory from before the person's marks: an agent is refused
+    // outright rather than shown a label no one can vouch for.
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    db.execute("DROP TABLE tag_vocabulary_person", []).unwrap();
+    drop(db);
+    for (name, arguments) in [
+        ("list_files", json!({})),
+        ("read_file", json!({"file_id":b.parse::<i64>().unwrap()})),
+    ] {
+        let refused = fixture.mcp_response(&["--allow-content"], name, arguments);
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(!refused.to_string().contains("Shore"), "{refused}");
+        assert!(refused.to_string().contains("filepnt index"), "{refused}");
+    }
 }

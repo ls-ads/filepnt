@@ -446,8 +446,10 @@ fn confirm(what: &str) -> Result<()> {
 }
 
 /// `annotate` from the command line: as `run_asking`, over the folder. With
-/// `--plan` it lists, per file, the hand-written fields the batch would
-/// replace and changes nothing; at a terminal it asks first unless `--yes`.
+/// `--plan` it lists the files the run would process, with the
+/// hand-written fields it would replace, and changes nothing; at a terminal
+/// it asks first unless `--yes`. It asks before any scan; if the scan then
+/// puts more hand-written fields in the run's way, nothing is replaced.
 pub(crate) fn run_batch_asking(
     inventory: &mut Inventory,
     batch: BatchOptions,
@@ -462,38 +464,15 @@ pub(crate) fn run_batch_asking(
         );
         return run_batch(inventory, batch, actor);
     }
-    if !ask.plan {
-        refresh(inventory, &batch.options, actor)?;
-    }
-    let wanted = fields(&batch.tasks);
-    let files: Vec<(i64, String, String)> = {
-        let mut statement = inventory
-            .db
-            .prepare("SELECT id, path, metadata FROM files WHERE root=?1 ORDER BY id")?;
-        statement
-            .query_map([&inventory.root_key], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let mut replaced = Vec::new();
-    for (file, path, metadata) in files {
-        let metadata: Value = serde_json::from_str(&metadata)?;
-        if (!batch.options.recursive && Path::new(&path).components().count() != 1)
-            || metadata["sensitive"] == true
-            || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
-        {
-            continue;
-        }
-        let fields = inventory.hand_written(file, &wanted)?;
-        if !fields.is_empty() {
-            replaced.push(json!({"file_id":file,"path":path,"fields":fields}));
-        }
-    }
+    crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
+    check_budget(batch.budget_tokens)?;
+    let (items, next_after) = batch_plan(inventory, &batch)?;
+    let replaced = replacing(&items);
     if ask.plan {
         return Ok(
             json!({"status":"planned","tasks":batch.tasks.name(),"model":model,
-            "replaces_hand_written":replaced}),
+            "indexes_first":!batch.options.skip_indexing,"items":items,
+            "next_after":next_after,"replaces_hand_written":replaced}),
         );
     }
     if !replaced.is_empty() {
@@ -515,9 +494,128 @@ pub(crate) fn run_batch_asking(
             .collect();
         confirm(&list.join("; "))?;
     }
+    if !batch.options.skip_indexing {
+        refresh(inventory, &batch.options, actor)?;
+        let (items, _) = batch_plan(inventory, &batch)?;
+        let confirmed: std::collections::HashSet<(i64, String)> = pairs(&replaced).collect();
+        ensure!(
+            pairs(&replacing(&items)).all(|pair| confirmed.contains(&pair)),
+            "the index changed since you were asked and the run would now replace more of what you wrote by hand; nothing was replaced, run it again"
+        );
+    }
     let mut batch = batch;
     batch.options.skip_indexing = true;
     run_batch(inventory, batch, actor)
+}
+
+/// The planned items that replace hand-written fields.
+fn replacing(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .filter(|item| {
+            item["replaces_hand_written"]
+                .as_array()
+                .is_some_and(|fields| !fields.is_empty())
+        })
+        .map(|item| {
+            json!({"file_id":item["file_id"],"path":item["path"],
+                "fields":item["replaces_hand_written"]})
+        })
+        .collect()
+}
+
+/// Each (file, field) a list of replacements names.
+fn pairs(replaced: &[Value]) -> impl Iterator<Item = (i64, String)> + '_ {
+    replaced.iter().flat_map(|item| {
+        let file = item["file_id"].as_i64().unwrap_or_default();
+        item["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(move |field| (file, field.to_owned()))
+    })
+}
+
+/// The files a model batch would process over the index as it stands, with
+/// the hand-written fields each would replace, and the cursor after them. A
+/// file found sensitive while being read, or a token budget, may stop the
+/// run sooner; nothing else differs.
+fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>, Option<i64>)> {
+    let wanted = fields(&batch.tasks);
+    let mut privacy = annotations::Privacy::default();
+    let mut items = Vec::new();
+    let mut next_after = None;
+    for (file, path, metadata) in candidates(inventory, batch.after)? {
+        if items.len() as u32 == batch.limit {
+            next_after = items
+                .last()
+                .and_then(|item: &Value| item["file_id"].as_i64());
+            break;
+        }
+        if !eligible(inventory, &mut privacy, batch, false, &path, &metadata)? {
+            continue;
+        }
+        let fields = inventory.hand_written(file, &wanted)?;
+        items.push(json!({"file_id":file,"path":path,"replaces_hand_written":fields}));
+    }
+    Ok((items, next_after))
+}
+
+fn candidates(inventory: &Inventory, after: i64) -> Result<Vec<(i64, String, Value)>> {
+    let mut statement = inventory
+        .db
+        .prepare("SELECT id, path, metadata FROM files WHERE root=?1 AND id>?2 ORDER BY id")?;
+    let rows = statement
+        .query_map(params![inventory.root_key, after], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(file, path, metadata)| Ok((file, path, serde_json::from_str(&metadata)?)))
+        .collect()
+}
+
+/// Whether a batch processes this file, before reading it.
+fn eligible(
+    inventory: &Inventory,
+    privacy: &mut annotations::Privacy,
+    batch: &BatchOptions,
+    caller: bool,
+    path: &str,
+    metadata: &Value,
+) -> Result<bool> {
+    let path = Path::new(path);
+    if (!batch.options.recursive && path.components().count() != 1)
+        || metadata["sensitive"] == true
+        || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
+    {
+        return Ok(false);
+    }
+    // An agent creates no store in a private folder: its files are
+    // skipped and the rest are done (A17).
+    if privacy
+        .file_root(&inventory.root.join(path))?
+        .as_deref()
+        .is_some_and(annotations::private_store_missing)
+    {
+        return Ok(false);
+    }
+    if batch.pending {
+        let store = inventory.store_for(privacy, path)?;
+        let done = match annotations::identity(metadata) {
+            // The caller cannot see private annotations, so it is told the file is private.
+            _ if caller && store.is_private() => false,
+            Ok(identity) => store.get(&identity)?.is_some_and(|(_, data)| {
+                annotations::is_current(&data, metadata) && batch.tasks.done(&data)
+            }),
+            Err(_) => true,
+        };
+        if done {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The annotation fields these tasks write.
@@ -585,22 +683,13 @@ pub(crate) fn run_batch(
     check_budget(batch.budget_tokens)?;
     refresh(inventory, &batch.options, actor)?;
     let mut runner = Runner::new(&batch.options.model)?;
+    let caller = matches!(runner, Runner::Caller);
     let mut privacy = annotations::Privacy::default();
-    let candidates: Vec<(i64, String, String)> = {
-        let mut statement = inventory
-            .db
-            .prepare("SELECT id, path, metadata FROM files WHERE root=?1 AND id>?2 ORDER BY id")?;
-        statement
-            .query_map(params![inventory.root_key, batch.after], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
     let mut results: Vec<Value> = Vec::new();
     let mut skipped = 0;
     let mut next_after = None;
     let mut budget_reached = false;
-    for (file, path, metadata) in candidates {
+    for (file, path, metadata) in candidates(inventory, batch.after)? {
         if results.len() as u32 == batch.limit {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
             break;
@@ -612,39 +701,9 @@ pub(crate) fn run_batch(
             budget_reached = true;
             break;
         }
-        let path = Path::new(&path);
-        let metadata: Value = serde_json::from_str(&metadata)?;
-        if (!batch.options.recursive && path.components().count() != 1)
-            || metadata["sensitive"] == true
-            || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
-        {
+        if !eligible(inventory, &mut privacy, &batch, caller, &path, &metadata)? {
             skipped += 1;
             continue;
-        }
-        // An agent creates no store in a private folder: its files are
-        // skipped and the rest are done (A17).
-        if privacy
-            .file_root(&inventory.root.join(path))?
-            .as_deref()
-            .is_some_and(annotations::private_store_missing)
-        {
-            skipped += 1;
-            continue;
-        }
-        if batch.pending {
-            let store = inventory.store_for(&mut privacy, path)?;
-            let done = match (annotations::identity(&metadata), &runner) {
-                // The caller cannot see private annotations, so it is told the file is private.
-                (_, Runner::Caller) if store.is_private() => false,
-                (Ok(identity), _) => store.get(&identity)?.is_some_and(|(_, data)| {
-                    annotations::is_current(&data, &metadata) && batch.tasks.done(&data)
-                }),
-                (Err(_), _) => true,
-            };
-            if done {
-                skipped += 1;
-                continue;
-            }
         }
         let result = process(inventory, file, &batch.tasks, &mut runner, actor).unwrap_or_else(
             |error| json!({"status":"failed","file_id":file,"error":format!("{error:#}")}),

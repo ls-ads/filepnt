@@ -67,7 +67,11 @@ impl Inventory {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut tagged = std::collections::HashSet::new();
         for (id, scheme) in rows {
-            let scheme: Value = serde_json::from_str(&scheme).unwrap_or_default();
+            // A scheme that cannot be read counts as built from tags.
+            let Ok(scheme) = serde_json::from_str::<Value>(&scheme) else {
+                tagged.insert(id);
+                continue;
+            };
             let from_tags = scheme["preset"].as_str().is_some_and(uses_embedded_tags)
                 || scheme["undo"]
                     .as_i64()
