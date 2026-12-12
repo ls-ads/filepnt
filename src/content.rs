@@ -343,6 +343,8 @@ pub(crate) struct Update {
     pub tags: Option<Vec<String>>,
     pub sexual_content: Option<bool>,
     pub private_info: Option<bool>,
+    /// Refuse unless the annotation is at this version (convention 7.10).
+    pub expect_version: Option<u64>,
 }
 
 /// A caller-supplied annotation (`annotate` / MCP `annotate_file`).
@@ -383,6 +385,7 @@ impl Annotation {
                 tags: self.tags,
                 sexual_content,
                 private_info: self.private_info,
+                expect_version: None,
             },
         ))
     }
@@ -619,8 +622,15 @@ impl Inventory {
         Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}))
     }
 
-    pub fn annotate_file(&self, file: i64, annotation: Annotation, actor: &str) -> Result<Value> {
-        let (revision, model, update) = annotation.into_update()?;
+    pub fn annotate_file(
+        &self,
+        file: i64,
+        annotation: Annotation,
+        actor: &str,
+        expect_version: Option<u64>,
+    ) -> Result<Value> {
+        let (revision, model, mut update) = annotation.into_update()?;
+        update.expect_version = expect_version;
         self.merge_annotation(
             file,
             revision,
@@ -686,6 +696,16 @@ impl Inventory {
             Some((stored, data)) if stored == revision => data,
             _ => json!({}),
         };
+        // Each change to a revision's annotation counts one version; a new
+        // revision starts again (convention 7.10).
+        let version = data["version"].as_u64().unwrap_or(0);
+        if let Some(expected) = update.expect_version
+            && expected != version
+        {
+            bail!(
+                "this annotation is at version {version}, not {expected}; read it again before changing it"
+            );
+        }
         // What the person wrote by hand for this revision is theirs: an
         // agent's result never replaces it (convention 13.8, section 9).
         let by_person = data["actor"] == "cli"
@@ -718,6 +738,7 @@ impl Inventory {
         fields.insert("model".into(), json!(model));
         fields.insert("profile".into(), json!(profile));
         fields.insert("actor".into(), json!(actor));
+        fields.insert("version".into(), json!(version + 1));
         let file_metadata = fs_scope::open(&self.root, path)?.into_std().metadata()?;
         fields.insert(
             "observed".into(),

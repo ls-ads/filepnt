@@ -477,6 +477,9 @@ enum AnnotationAction {
         #[command(flatten)]
         target: Target,
         file_id: i64,
+        /// Refuse unless the annotation is still at this version.
+        #[arg(long)]
+        expect_version: Option<u64>,
     },
 }
 
@@ -1279,8 +1282,13 @@ fn run() -> Result<()> {
             ..
         } => inventory.read_file(file_id, after.unwrap_or(offset), limit, image)?,
         Command::Annotation {
-            action: AnnotationAction::Set { file_id, .. },
-        } => inventory.annotate_file(file_id, read_json()?, "cli")?,
+            action:
+                AnnotationAction::Set {
+                    file_id,
+                    expect_version,
+                    ..
+                },
+        } => inventory.annotate_file(file_id, read_json()?, "cli", expect_version)?,
         Command::Summarize { options, .. } => tasks::run(
             &mut inventory,
             file_target.context("select a task file")?,

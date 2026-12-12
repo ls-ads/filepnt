@@ -2949,3 +2949,86 @@ fn writes_record_their_message_and_report_what_changed() {
         "{refused}"
     );
 }
+
+#[test]
+fn annotation_edits_are_refused_against_a_stale_version() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    fixture.run("index");
+    let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
+    let set = |summary: &str, expect: Option<&str>| {
+        let mut command = fixture.command();
+        command.args(["annotation", "set", "1"]);
+        if let Some(version) = expect {
+            command.args(["--expect-version", version]);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"summary":summary,"model":"synthetic","revision":revision})
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // A new annotation is at version 0 until written; each change counts one.
+    let first = set("First", Some("0"));
+    assert!(first.status.success(), "{first:?}");
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first["annotation"]["version"], 1, "{first}");
+    assert!(set("Second", Some("1")).status.success());
+
+    // A stale version is refused and the annotation is unchanged.
+    let stale = set("Lost update", Some("1"));
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("at version 2, not 1"),
+        "{stale:?}"
+    );
+    let read = fixture.run_args(&["file", "read", "1"]);
+    assert_eq!(read["annotation"]["summary"], "Second");
+    assert_eq!(read["annotation"]["version"], 2);
+
+    // Without expect_version the edit goes ahead, as before.
+    assert!(set("Third", None).status.success());
+
+    // MCP takes the same check, on a file the agent annotates itself.
+    fs::write(fixture.path("other.txt"), "another note").unwrap();
+    fixture.run("index");
+    let listed = fixture.run("file list")["items"].clone();
+    let other_id = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "other.txt")
+        .unwrap()["file_id"]
+        .as_i64()
+        .unwrap();
+    let other = fixture.run_args(&["file", "read", &other_id.to_string()])["revision"].clone();
+    let agent = |version: u64| {
+        fixture.mcp_response(
+            &["--allow-content"],
+            "set_annotation",
+            json!({"file_id":other_id,"expect_version":version,
+                "annotation":{"summary":"Agent","model":"m","revision":other}}),
+        )
+    };
+    let accepted = agent(0);
+    assert!(accepted["result"]["isError"].is_null(), "{accepted}");
+    assert!(
+        accepted.to_string().contains(r#"\"version\":1"#),
+        "{accepted}"
+    );
+    let refused = agent(0);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused.to_string().contains("at version 1, not 0"),
+        "{refused}"
+    );
+}

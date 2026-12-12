@@ -595,7 +595,8 @@ pub(crate) fn tools() -> Value {
         json!({"file_id":id,"annotation":{"type":"object","additionalProperties":false,
             "required":["revision","model"],
             "properties":{"revision":text,"summary":text,"tags":{"type":"array","items":text},
-            "sexual_content":{"type":"boolean"},"private_info":{"type":"boolean"},"model":text}}}),
+            "sexual_content":{"type":"boolean"},"private_info":{"type":"boolean"},"model":text}},
+            "expect_version":{"type":"integer","minimum":0}}),
         &["file_id", "annotation"],
     ));
     tools.push(tool(
@@ -1013,6 +1014,14 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
             id("file_id")?,
             serde_json::from_value(arguments["annotation"].clone())?,
             actor(),
+            match arguments.get("expect_version") {
+                None | Some(Value::Null) => None,
+                Some(version) => Some(
+                    version
+                        .as_u64()
+                        .context("expect_version must be a whole number")?,
+                ),
+            },
         ),
         Some("apply_plan") => inventory.apply(id("plan_id")?, actor()),
         Some("add_job") => {
