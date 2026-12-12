@@ -2368,9 +2368,12 @@ fn empty_and_tiny_files_are_never_matched_by_content() {
         with_fake_model(&fixture);
         fixture.run("index");
         by_hand_at(&fixture, "first.txt", "Mine, small.");
-        fs::remove_file(fixture.path("first.txt")).unwrap();
+        // The second file is made before the first goes, so it cannot take
+        // the first's freed identity (as ext4 would) and only its content
+        // could match; a reused identity has its own test.
         fs::create_dir(fixture.path("other")).unwrap();
         fs::write(fixture.path("other/second.txt"), text).unwrap();
+        fs::remove_file(fixture.path("first.txt")).unwrap();
         agent_indexes(&fixture);
         let saved = agent_submits(
             &fixture,
