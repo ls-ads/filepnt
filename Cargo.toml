@@ -13,23 +13,29 @@ regex = "1"
 blake3 = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 kamadak-exif = "0.6"
 lofty = "0.26"
-zip = { version = "7", default-features = false, features = ["deflate"] }
-quick-xml = "0.39"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
 ignore = "0.4"
 walkdir = "2"
 cap-std = "4"
 cap-fs-ext = "4"
-crossterm = "0.29"
-unicode-width = "0.2"
+ratatui = "0.30"
+ureq = { version = "3.6", default-features = false, features = ["json"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[features]
+# Test seam only: lets FILEPNT_TEST_OS_HOME stand in for the folder the
+# operating system reports, so the integration tests can exercise trusted
+# configuration without touching the real per-user config. Never enable it
+# in a build you install; it would let an environment variable confer trust.
+test-trust = []

@@ -4,3 +4,6 @@
 *.sqlite3-shm
 *.sqlite3-wal
 *.sqlite3.lock
+
+# Local development notes (machine-specific setup)
+/HANDOFF.md

@@ -1,0 +1,15 @@
+# cargo-deny policy: known vulnerabilities, banned or duplicate crates, and
+# where crates may come from. Run with `cargo deny check advisories bans sources`.
+
+[advisories]
+# Fail on vulnerabilities and on unmaintained or yanked crates.
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
