@@ -2728,3 +2728,42 @@ fn an_ungranted_agent_cannot_tell_detected_from_marked_files() {
     fixture.run("index");
     compare("after a rescan");
 }
+
+#[test]
+fn an_agent_never_sees_a_key_variable_name() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "an ordinary note").unwrap();
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model keyed]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nkey_env = FILEPNT_TEST_UNSET_KEY_NAME\nprivate = no\n\n[folder {}]\nallow = annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    // The key is missing; the agent learns that, not where the key lives (section 5).
+    let response = fixture.mcp_response(
+        &["--allow-annotate"],
+        "annotate_files",
+        json!({"model":"keyed","tasks":"summarize"}),
+    );
+    let text = response.to_string();
+    assert!(!text.contains("FILEPNT_TEST_UNSET_KEY_NAME"), "{text}");
+    assert!(text.contains("no usable key"), "{text}");
+    // A failed batch exits 1 with one prefixed line (IFACE-006).
+    let failed = fixture
+        .command()
+        .args([
+            "file",
+            "annotate",
+            "--model",
+            "keyed",
+            "--tasks",
+            "summarize",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.lines().all(|line| line.starts_with("filepnt: ")),
+        "{stderr}"
+    );
+}
