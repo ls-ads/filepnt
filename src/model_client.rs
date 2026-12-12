@@ -17,11 +17,18 @@ pub(crate) struct ModelClient {
     http: ureq::Agent,
     /// Tokens this client has used, as the endpoint reports them.
     used: std::cell::Cell<u64>,
+    /// The model the endpoint said answered the last request, if it said.
+    reported: std::cell::RefCell<Option<String>>,
 }
 
 impl ModelClient {
-    pub(crate) fn model_id(&self) -> &str {
-        &self.model_id
+    /// The model to record: the one the endpoint reported answering, or
+    /// the profile's model ID when it reported none (convention 13.7).
+    pub(crate) fn model_id(&self) -> String {
+        self.reported
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.model_id.clone())
     }
 
     /// Tokens used so far: the endpoint's `usage.total_tokens`, or about four
@@ -41,6 +48,13 @@ impl ModelClient {
             "model":self.model_id,"stream":false,"temperature":0,"max_tokens":max_tokens,"reasoning_effort":"off",
             "messages":[{"role":"system","content":prompt},{"role":"user","content":context.to_string()}]
         }))?;
+        if let Some(model) = response["model"].as_str().filter(|model| {
+            (1..=128).contains(&model.len())
+                && model.bytes().all(|byte| byte.is_ascii_graphic())
+                && !crate::content::contains_secret(model)
+        }) {
+            self.reported.replace(Some(model.to_owned()));
+        }
         let reported = response["usage"]["total_tokens"].as_u64();
         let estimated = || {
             let sent = prompt.len() + context.to_string().len();
@@ -78,6 +92,7 @@ impl ModelClient {
             auth,
             http,
             used: std::cell::Cell::new(0),
+            reported: std::cell::RefCell::new(None),
         };
         let mut request = client.http.get(format!("{}/models", client.endpoint));
         if let Some(auth) = &client.auth {

@@ -388,7 +388,7 @@ fn process(
     let saved = inventory.merge_annotation(
         file,
         revision.to_owned(),
-        (client.model_id().to_owned(), &profile.name),
+        (client.model_id(), &profile.name),
         tasks.parse(result)?,
         actor,
         private,

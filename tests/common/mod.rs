@@ -248,6 +248,170 @@ pub fn fake_model() -> (u16, std::sync::Arc<AtomicU64>) {
     (port, calls)
 }
 
+/// One HTTP request a recording fake model received.
+#[derive(Clone, Debug)]
+pub struct Received {
+    pub method: String,
+    pub path: String,
+    /// Header names in lower case, as sent.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Received {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+/// A loopback OpenAI-compatible endpoint that records every request.
+pub struct RecordingModel {
+    pub port: u16,
+    pub endpoint: String,
+    received: std::sync::Arc<std::sync::Mutex<Vec<Received>>>,
+}
+
+impl RecordingModel {
+    pub fn received(&self) -> Vec<Received> {
+        self.received.lock().unwrap().clone()
+    }
+
+    /// The chat completion requests, in order.
+    pub fn completions(&self) -> Vec<Received> {
+        self.received()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .collect()
+    }
+
+    /// How many times a client connected and asked for the model list.
+    pub fn model_lists(&self) -> usize {
+        self.received()
+            .iter()
+            .filter(|request| request.method == "GET")
+            .count()
+    }
+}
+
+/// Like `fake_model`, but listening on `host` (`127.0.0.1` or `[::1]`),
+/// listing `listed` under /models, reporting `reported` (if given) as the
+/// model of each completion, and recording every request. It answers each
+/// file task with the fields its schema requires, and each tag mapping with
+/// one label for every tag. Returns None if `host` cannot be bound here.
+pub fn recording_model(host: &str, listed: &str, reported: Option<&str>) -> Option<RecordingModel> {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind(format!("{host}:0")).ok()?;
+    let port = listener.local_addr().unwrap().port();
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = received.clone();
+    let listed = listed.to_owned();
+    let reported = reported.map(str::to_owned);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_owned();
+            let path = parts.next().unwrap_or_default().to_owned();
+            let mut headers = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim().to_owned();
+                    if name == "content-length" {
+                        length = value.parse().unwrap();
+                    }
+                    headers.push((name, value));
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let reply = if method == "GET" {
+                json!({"data":[{"id":listed}]})
+            } else {
+                let mut reply = json!({"choices":[{"finish_reason":"stop",
+                    "message":{"content":fake_answer(&body).to_string()}}],
+                    "usage":{"total_tokens":100}});
+                if let Some(reported) = &reported {
+                    reply["model"] = json!(reported);
+                }
+                reply
+            }
+            .to_string();
+            recorded.lock().unwrap().push(Received {
+                method,
+                path,
+                headers,
+                body,
+            });
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    Some(RecordingModel {
+        port,
+        endpoint: format!("http://{host}:{port}/v1"),
+        received,
+    })
+}
+
+/// The answer a recording fake gives a chat completion request.
+fn fake_answer(body: &str) -> Value {
+    let request: Value = serde_json::from_str(body).unwrap_or_default();
+    let system = request["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let user = request["messages"][1]["content"]
+        .as_str()
+        .unwrap_or_default();
+    if system.starts_with("Assign a standardized label") {
+        let context: Value = serde_json::from_str(user).unwrap_or_default();
+        let mapping: serde_json::Map<String, Value> = context["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|tag| (tag.to_owned(), json!("standard-label")))
+            .collect();
+        return json!({ "mapping": mapping });
+    }
+    let schema: Value = system
+        .split_once("matching this schema: ")
+        .and_then(|(_, schema)| serde_json::from_str(schema).ok())
+        .unwrap_or_default();
+    let mut answer = serde_json::Map::new();
+    for field in schema["required"].as_array().into_iter().flatten() {
+        let field = field.as_str().unwrap_or_default();
+        let value = match field {
+            "summary" => json!("A synthetic note."),
+            "tags" => json!(["synthetic"]),
+            _ => json!(false),
+        };
+        answer.insert(field.to_owned(), value);
+    }
+    Value::Object(answer)
+}
+
 /// Write an annotation by hand, as the person does with `annotation set`.
 pub fn set_by_hand(fixture: &Fixture, id: &str, annotation: Value) {
     let output = fixture.submit(&["annotation", "set", id], &annotation);
