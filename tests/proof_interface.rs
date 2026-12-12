@@ -229,7 +229,7 @@ fn editor(dir: &Path, source: &Path) -> PathBuf {
         let script = dir.join("editor.sh");
         fs::write(
             &script,
-            format!("#!/bin/sh\ncp '{}' \"$1\"\n", source.display()),
+            format!("#!/bin/sh\n/bin/cp '{}' \"$1\"\n", source.display()),
         )
         .unwrap();
         make_executable(&script);
