@@ -540,15 +540,14 @@ pub(crate) fn upgrade_stores(db: &Connection, root_key: Option<&[u8]>) -> Result
     if main {
         add_path_column(&tx)?;
     }
-    let files: Vec<(Vec<u8>, String, String)> = {
-        let mut statement =
-            tx.prepare("SELECT root, path, metadata FROM files WHERE ?1 IS NULL OR root=?1")?;
-        let rows = statement.query_map([root_key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for (root, path, metadata) in files {
+    // The files are read one at a time, never held, so the person's scan
+    // that runs this keeps its memory flat (IDX-004).
+    let mut statement =
+        tx.prepare("SELECT root, path, metadata FROM files WHERE ?1 IS NULL OR root=?1")?;
+    let mut rows = statement.query([root_key])?;
+    while let Some(row) = rows.next()? {
+        let (root, path, metadata): (Vec<u8>, String, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
         let absolute = key_path(&root).join(&path);
         let store: &Connection = match privacy.file_root(&absolute) {
             Ok(None) if main => &tx,
@@ -614,6 +613,8 @@ pub(crate) fn upgrade_stores(db: &Connection, root_key: Option<&[u8]>) -> Result
             params![path_text(&absolute), identity],
         )?;
     }
+    drop(rows);
+    drop(statement);
     for store in private.values() {
         store.execute(
             "INSERT OR IGNORE INTO store_marks(name) VALUES (?1)",
@@ -632,6 +633,7 @@ pub(crate) fn upgrade_stores(db: &Connection, root_key: Option<&[u8]>) -> Result
 }
 
 /// A file of the inventory as the person's scan left it.
+#[derive(Clone)]
 struct Seen {
     relative: String,
     path: String,
@@ -645,7 +647,8 @@ struct Seen {
 pub(crate) fn creation_times(db: &Connection, root_key: &[u8]) -> Result<HashMap<String, Value>> {
     let mut statement = db.prepare(
         "SELECT json_extract(metadata,'$.platform.identity'), json_extract(metadata,'$.created_ns')
-        FROM files WHERE root=?1",
+        FROM files WHERE root=?1
+          AND json_extract(metadata,'$.platform.identity') IN (SELECT identity FROM file_annotations)",
     )?;
     let rows = statement.query_map([root_key], |row| {
         Ok((
@@ -677,163 +680,263 @@ pub(crate) fn follow_files(
     before: &HashMap<String, Value>,
 ) -> Result<()> {
     let mut privacy = Privacy::default();
-    let mut stores: Vec<(Option<PathBuf>, Vec<Seen>)> = vec![(None, Vec::new())];
-    {
-        let mut statement = db.prepare("SELECT path, metadata FROM files WHERE root=?1")?;
-        let rows = statement.query_map([root_key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (relative, metadata) = row?;
-            let metadata: Value = serde_json::from_str(&metadata)?;
-            let absolute = root.join(&relative);
-            let private_root = privacy.file_root(&absolute)?;
-            let seen = Seen {
-                path: path_text(&absolute),
-                relative,
-                identity: metadata["platform"]["identity"].as_str().map(str::to_owned),
-                bytes: metadata["bytes"].as_u64().unwrap_or(0),
-                created: metadata["created_ns"].clone(),
-            };
-            match stores.iter_mut().find(|(root, _)| *root == private_root) {
-                Some((_, files)) => files.push(seen),
-                None => stores.push((private_root, vec![seen])),
-            }
-        }
+    // Each store's records, loaded once; the files are then read one at a
+    // time and only those a record could be are kept, so the person's scan
+    // keeps its memory flat (IDX-004).
+    let mut states: Vec<Following> = Vec::new();
+    if let Some(state) = Following::open(None, Store::Main(db), root, before)? {
+        states.push(state);
     }
-    for (private_root, files) in &stores {
-        let store = match private_root {
-            None => Store::Main(db),
-            Some(private_root) if private_store_exists(private_root) => {
-                let Ok(store) = private_store(private_root) else {
-                    continue;
-                };
-                Store::Private(store)
+    let mut opened: Vec<Option<PathBuf>> = vec![None];
+    let mut statement = db.prepare("SELECT path, metadata FROM files WHERE root=?1")?;
+    let mut rows = statement.query([root_key])?;
+    while let Some(row) = rows.next()? {
+        let (relative, metadata): (String, String) = (row.get(0)?, row.get(1)?);
+        let absolute = root.join(&relative);
+        let private_root = privacy.file_root(&absolute)?;
+        if !opened.contains(&private_root) {
+            opened.push(private_root.clone());
+            if let Some(folder) = &private_root
+                && private_store_exists(folder)
+                && let Ok(store) = private_store(folder)
+                && let Some(state) =
+                    Following::open(private_root.clone(), Store::Private(store), root, before)?
+            {
+                states.push(state);
             }
-            Some(_) => continue,
-        };
-        if !upgraded(&store)? {
-            continue;
         }
-        follow_store(&store, root, files, before)?;
+        let Some(state) = states.iter_mut().find(|state| state.root == private_root) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_str::<Value>(&metadata) else {
+            continue;
+        };
+        state.offer(Seen {
+            path: path_text(&absolute),
+            relative,
+            identity: metadata["platform"]["identity"].as_str().map(str::to_owned),
+            bytes: metadata["bytes"].as_u64().unwrap_or(0),
+            created: metadata["created_ns"].clone(),
+        });
+    }
+    drop(rows);
+    drop(statement);
+    for state in states {
+        state.settle(root)?;
     }
     Ok(())
 }
 
-fn follow_store(
-    store: &Store,
-    root: &Path,
-    files: &[Seen],
-    before: &HashMap<String, Value>,
-) -> Result<()> {
-    let records = store.kept(
-        "SELECT identity, revision, data, path FROM file_annotations WHERE path IS NOT NULL",
-        [],
-    )?;
-    let tx = store.unchecked_transaction()?;
-    for record in records {
-        let Some(stored) = record.path.clone() else {
-            continue;
-        };
-        if !inside(&stored, root) {
-            continue;
+/// A record of the person's scan and the files that could be it.
+struct Candidate {
+    record: Kept,
+    stored: String,
+    created: Value,
+    by_identity: Vec<Seen>,
+    at_path: Vec<Seen>,
+    same_size: Vec<Seen>,
+}
+
+/// One store's records, as the person's scan matches files to them.
+struct Following<'a> {
+    root: Option<PathBuf>,
+    store: Store<'a>,
+    candidates: Vec<Candidate>,
+    by_identity: HashMap<String, Vec<usize>>,
+    by_path: HashMap<String, Vec<usize>>,
+    by_size: HashMap<u64, Vec<usize>>,
+}
+
+fn path_key(path: &str) -> String {
+    if CASE_FOLDS {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+impl<'a> Following<'a> {
+    /// The store's records inside `root`, or none to follow.
+    fn open(
+        private_root: Option<PathBuf>,
+        store: Store<'a>,
+        root: &Path,
+        before: &HashMap<String, Value>,
+    ) -> Result<Option<Self>> {
+        if !upgraded(&store)? {
+            return Ok(None);
         }
-        // An earlier record of this pass may have taken this one's place.
-        let still: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_annotations WHERE identity=?1)",
-            [&record.identity],
-            |row| row.get(0),
+        let records = store.kept(
+            "SELECT identity, revision, data, path FROM file_annotations WHERE path IS NOT NULL",
+            [],
         )?;
-        if !still {
-            continue;
+        let mut following = Self {
+            root: private_root,
+            store,
+            candidates: Vec::new(),
+            by_identity: HashMap::new(),
+            by_path: HashMap::new(),
+            by_size: HashMap::new(),
+        };
+        for record in records {
+            let Some(stored) = record.path.clone().filter(|stored| inside(stored, root)) else {
+                continue;
+            };
+            let created = record.data["observed"]
+                .get("created_ns")
+                .cloned()
+                .or_else(|| before.get(&record.identity).cloned())
+                .unwrap_or(Value::Null);
+            let index = following.candidates.len();
+            following
+                .by_identity
+                .entry(record.identity.clone())
+                .or_default()
+                .push(index);
+            following
+                .by_path
+                .entry(path_key(&stored))
+                .or_default()
+                .push(index);
+            if let Some(len) =
+                revision_len(&record.revision).filter(|len| *len >= CONTENT_MATCH_MIN)
+            {
+                following.by_size.entry(len).or_default().push(index);
+            }
+            following.candidates.push(Candidate {
+                record,
+                stored,
+                created,
+                by_identity: Vec::new(),
+                at_path: Vec::new(),
+                same_size: Vec::new(),
+            });
         }
-        let created = record.data["observed"]
-            .get("created_ns")
-            .cloned()
-            .or_else(|| before.get(&record.identity).cloned())
-            .unwrap_or(Value::Null);
-        let by_identity: Vec<&Seen> = files
-            .iter()
-            .filter(|file| file.identity.as_deref() == Some(record.identity.as_str()))
-            .filter(|file| created.is_null() || file.created.is_null() || file.created == created)
-            .collect();
-        let at_path: Vec<&Seen> = files
-            .iter()
-            .filter(|file| same_path(&file.path, &stored))
-            .collect();
-        let mut candidates: Vec<&Seen> = Vec::new();
-        for file in by_identity.iter().chain(&at_path) {
-            if !candidates.iter().any(|seen| seen.path == file.path) {
-                candidates.push(file);
+        Ok((!following.candidates.is_empty()).then_some(following))
+    }
+
+    /// Keep `file` for each record it could be.
+    fn offer(&mut self, file: Seen) {
+        if let Some(identity) = &file.identity
+            && let Some(indexes) = self.by_identity.get(identity)
+        {
+            for &index in indexes {
+                let candidate = &mut self.candidates[index];
+                if candidate.created.is_null()
+                    || file.created.is_null()
+                    || file.created == candidate.created
+                {
+                    candidate.by_identity.push(file.clone());
+                }
             }
         }
-        if by_identity.is_empty()
-            && let Some(len) =
-                revision_len(&record.revision).filter(|len| *len >= CONTENT_MATCH_MIN)
+        if let Some(indexes) = self.by_path.get(&path_key(&file.path)) {
+            for &index in indexes {
+                self.candidates[index].at_path.push(file.clone());
+            }
+        }
+        if let Some(indexes) = self.by_size.get(&file.bytes) {
+            for &index in indexes {
+                self.candidates[index].same_size.push(file.clone());
+            }
+        }
+    }
+
+    /// Move, keep or hold each record, as its candidates allow.
+    fn settle(self, root: &Path) -> Result<()> {
+        let store = self.store;
+        let tx = store.unchecked_transaction()?;
+        for Candidate {
+            record,
+            stored,
+            by_identity,
+            at_path,
+            same_size,
+            ..
+        } in self.candidates
         {
-            let hash = content_hash(&record.revision);
-            for file in files.iter().filter(|file| file.bytes == len) {
-                if candidates.iter().any(|seen| seen.path == file.path) {
-                    continue;
-                }
-                if fs_scope::revision(root, Path::new(&file.relative))
-                    .is_ok_and(|revision| content_hash(&revision) == hash)
-                {
+            // An earlier record of this pass may have taken this one's place.
+            let still: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_annotations WHERE identity=?1)",
+                [&record.identity],
+                |row| row.get(0),
+            )?;
+            if !still {
+                continue;
+            }
+            let mut candidates: Vec<&Seen> = Vec::new();
+            for file in by_identity.iter().chain(&at_path) {
+                if !candidates.iter().any(|seen| seen.path == file.path) {
                     candidates.push(file);
                 }
             }
-        }
-        let target = match candidates.as_slice() {
-            [] => continue,
-            [file] => *file,
-            _ => {
-                if record.persons() {
-                    let listed: Vec<(String, String)> = candidates
-                        .iter()
-                        .filter_map(|file| Some((file.identity.clone()?, file.path.clone())))
-                        .collect();
-                    Store::Main(&tx).wait(&record.identity, &listed)?;
+            if by_identity.is_empty() {
+                let hash = content_hash(&record.revision);
+                for file in &same_size {
+                    if candidates.iter().any(|seen| seen.path == file.path) {
+                        continue;
+                    }
+                    if fs_scope::revision(root, Path::new(&file.relative))
+                        .is_ok_and(|revision| content_hash(&revision) == hash)
+                    {
+                        candidates.push(file);
+                    }
                 }
+            }
+            let target = match candidates.as_slice() {
+                [] => continue,
+                [file] => *file,
+                _ => {
+                    if record.persons() {
+                        let listed: Vec<(String, String)> = candidates
+                            .iter()
+                            .filter_map(|file| Some((file.identity.clone()?, file.path.clone())))
+                            .collect();
+                        Store::Main(&tx).wait(&record.identity, &listed)?;
+                    }
+                    continue;
+                }
+            };
+            let Some(identity) = target.identity.clone() else {
+                continue;
+            };
+            if identity == record.identity && target.path == stored {
+                tx.execute(
+                    "DELETE FROM file_annotation_waiting WHERE record=?1",
+                    [&record.identity],
+                )?;
                 continue;
             }
-        };
-        let Some(identity) = target.identity.clone() else {
-            continue;
-        };
-        if identity == record.identity && target.path == stored {
-            tx.execute(
-                "DELETE FROM file_annotation_waiting WHERE record=?1",
-                [&record.identity],
-            )?;
-            continue;
-        }
-        let theirs: Option<Kept> = if identity == record.identity {
-            None
-        } else {
-            Store::Main(&tx)
+            let theirs: Option<Kept> = if identity == record.identity {
+                None
+            } else {
+                Store::Main(&tx)
                 .kept(
                     "SELECT identity, revision, data, path FROM file_annotations WHERE identity=?1",
                     [&identity],
                 )?
                 .into_iter()
                 .next()
-        };
-        match theirs {
-            // Both hold the person's fields: the person says which stays.
-            Some(theirs) if theirs.persons() && record.persons() => {
-                Store::Main(&tx).wait(&record.identity, &[(identity, target.path.clone())])?;
+            };
+            match theirs {
+                // Both hold the person's fields: the person says which stays.
+                Some(theirs) if theirs.persons() && record.persons() => {
+                    Store::Main(&tx).wait(&record.identity, &[(identity, target.path.clone())])?;
+                }
+                Some(_) if !record.persons() => {
+                    tx.execute(
+                        "DELETE FROM file_annotations WHERE identity=?1",
+                        [&record.identity],
+                    )?;
+                }
+                _ => {
+                    Store::Main(&tx).follow(&record.identity, &identity, Path::new(&target.path))?
+                }
             }
-            Some(_) if !record.persons() => {
-                tx.execute(
-                    "DELETE FROM file_annotations WHERE identity=?1",
-                    [&record.identity],
-                )?;
-            }
-            _ => Store::Main(&tx).follow(&record.identity, &identity, Path::new(&target.path))?,
         }
+        tx.commit()?;
+        Ok(())
     }
-    tx.commit()?;
-    Ok(())
 }
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
