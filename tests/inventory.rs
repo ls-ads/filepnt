@@ -3000,6 +3000,24 @@ fn env_names_never_return_a_profiles_key_variable() {
     let text = other.to_string();
     assert!(text.contains("APP_NAME"), "{text}");
     assert!(!text.contains("FILEPNT_TEST_PROFILE_KEY"), "{text}");
+    // The command line holds the same, at a terminal and from a script.
+    for person in [true, false] {
+        let run = |path: &str| {
+            let mut command = fixture.command();
+            if !person {
+                command.env_remove("FILEPNT_TEST_TERMINAL");
+            }
+            command.args(["env-names", path]).output().unwrap()
+        };
+        let refused = run(".env");
+        assert!(!refused.status.success(), "{refused:?}");
+        let shown = format!("{refused:?}");
+        assert!(!shown.contains("FILEPNT_TEST_PROFILE_KEY"), "{shown}");
+        let other = run("app/.env");
+        assert!(other.status.success(), "{other:?}");
+        let names: Value = serde_json::from_slice(&other.stdout).unwrap();
+        assert_eq!(names["names"], json!(["APP_NAME"]), "{names}");
+    }
 }
 
 #[test]
