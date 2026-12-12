@@ -96,6 +96,44 @@ pub(crate) fn key_path(key: &[u8]) -> PathBuf {
 
 /// `YYYY-MM-DD` (UTC) for seconds since the Unix epoch, using Howard
 /// Hinnant's days-to-civil algorithm.
+/// A time kept as nanoseconds since 1970 as it leaves the tool: RFC 3339 in
+/// UTC, to the nanosecond.
+pub(crate) fn rfc3339_from_nanos(nanos: &str) -> Option<String> {
+    let nanos: i128 = nanos.parse().ok()?;
+    let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let of_day = seconds.rem_euclid(86_400);
+    Some(format!(
+        "{}T{:02}:{:02}:{:02}.{fraction:09}Z",
+        civil_date(seconds),
+        of_day / 3_600,
+        of_day % 3_600 / 60,
+        of_day % 60
+    ))
+}
+
+/// Replace every `<name>_ns` time in an answer with `<name>` in RFC 3339, so
+/// no time leaves the tool as a count since 1970 (IFACE-007).
+pub(crate) fn public_times(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            let times: Vec<String> = fields
+                .iter()
+                .filter(|(key, value)| key.ends_with("_ns") && value.is_string())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in times {
+                let nanos = fields.remove(&key).unwrap_or_default();
+                let time = nanos.as_str().and_then(rfc3339_from_nanos);
+                fields.insert(key.trim_end_matches("_ns").to_owned(), json!(time));
+            }
+            fields.values_mut().for_each(public_times);
+        }
+        Value::Array(items) => items.iter_mut().for_each(public_times),
+        _ => {}
+    }
+}
+
 fn civil_date(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
@@ -122,6 +160,14 @@ mod tests {
         assert_eq!(super::civil_date(951_782_400), "2000-02-29");
         assert_eq!(super::civil_date(1_797_009_921), "2026-12-11");
         assert_eq!(super::civil_date(-86_400), "1969-12-31");
+        assert_eq!(
+            super::rfc3339_from_nanos("1797009921000000123").as_deref(),
+            Some("2026-12-11T17:25:21.000000123Z")
+        );
+        assert_eq!(
+            super::rfc3339_from_nanos("-1").as_deref(),
+            Some("1969-12-31T23:59:59.999999999Z")
+        );
     }
 }
 

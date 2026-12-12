@@ -1186,8 +1186,15 @@ fn legacy_annotations_and_revisions_are_migrated() {
         "{}:{}:{}:{debug}:{}",
         parts[0], parts[1], parts[2], parts[4]
     );
-    let metadata = fixture.run("file list")["items"][0]["metadata"].clone();
     let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    // As stored: answers carry times in RFC 3339, the inventory nanoseconds.
+    let metadata: Value = serde_json::from_str(
+        &db.query_row("SELECT metadata FROM files LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
+    )
+    .unwrap();
     db.execute_batch(
         "DELETE FROM file_annotations;
         CREATE TABLE annotations (file INTEGER PRIMARY KEY, revision TEXT NOT NULL,
@@ -3343,8 +3350,15 @@ fn a_field_without_a_recorded_author_is_the_persons() {
     fixture.run("index");
     let read = fixture.run_args(&["file", "read", "1"]);
     let revision = read["revision"].clone();
-    let metadata = fixture.run("file list")["items"][0]["metadata"].clone();
     let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    // As stored: answers carry times in RFC 3339, the inventory nanoseconds.
+    let metadata: Value = serde_json::from_str(
+        &db.query_row("SELECT metadata FROM files LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO file_annotations(identity,revision,data) VALUES (?1,?2,?3)",
         rusqlite::params![

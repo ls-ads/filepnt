@@ -1002,6 +1002,8 @@ pub(crate) fn shape(
     {
         object.insert("data_note".into(), json!(DATA_NOTE));
     }
+    // Every time that leaves the tool is RFC 3339 in UTC (IFACE-007).
+    crate::inventory::public_times(&mut result);
     result
 }
 

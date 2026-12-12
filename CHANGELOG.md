@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Every time an answer carries is RFC 3339 in UTC: a file's `modified_ns` and `created_ns` (nanoseconds since 1970) are now `modified` and `created`, in file metadata, event `before` and `after`, and annotation history. The inventory still stores nanoseconds.
 - The command line records `cli:terminal` only when stdin is a terminal. Anything else, including data piped on stdin, is `cli:script`, which is guarded like an agent. `annotation set` and `task submit` take `--file PATH` so the person can give their JSON without a pipe.
 - `file summarize`, `file tag`, `file classify` and `file annotate` with a registered model take `--plan`, which lists the hand-written fields a run would replace and changes nothing. At a terminal such a run asks first, unless `--yes`. The replaced text is kept in the annotation's history.
 - `file annotate --plan` lists every file the run would process, honouring `--pending`, `--limit` and `--cursor`. At a terminal `file annotate` asks before it indexes. If indexing then puts more hand-written fields in its way, it stops and replaces nothing.

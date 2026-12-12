@@ -860,3 +860,136 @@ fn quick_hashes_see_content_changed_in_place_with_size_and_time_kept() {
     assert_eq!(run["changes"]["job_modified"], 1, "{run}");
     assert_eq!(modified_events(&fixture, "notes.txt"), 3);
 }
+
+/// Whether `text` is an RFC 3339 time in UTC: `YYYY-MM-DDTHH:MM:SS`, an
+/// optional fraction, then `Z`.
+fn is_rfc3339_utc(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    bytes.len() >= 20
+        && digits(0..4)
+        && bytes[4] == b'-'
+        && digits(5..7)
+        && bytes[7] == b'-'
+        && digits(8..10)
+        && bytes[10] == b'T'
+        && digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16)
+        && bytes[16] == b':'
+        && digits(17..19)
+        && text.ends_with('Z')
+        && (bytes.len() == 20
+            || (bytes[19] == b'.' && digits(20..bytes.len() - 1) && bytes.len() > 21))
+}
+
+/// Every time in an answer, by the key it sits under; fails on a key that
+/// names a count since 1970 (`*_ns`, `*_epoch`) or a number under a time key.
+fn times(value: &Value, found: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                assert!(
+                    !key.ends_with("_ns") && !key.ends_with("epoch"),
+                    "a time left as a count: {key} = {value}"
+                );
+                if ["time", "last_finished", "modified", "created"].contains(&key.as_str()) {
+                    assert!(!value.is_number(), "{key} is a number: {value}");
+                    if let Some(text) = value.as_str() {
+                        found.push((key.clone(), text.to_owned()));
+                    }
+                }
+                times(value, found);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| times(item, found)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_time_that_leaves_the_tool_is_rfc_3339_in_utc_or_the_text_form() {
+    let fixture = Fixture::new();
+    let file = fixture.path("notes.txt");
+    fs::write(&file, "one").unwrap();
+    fixture.run("index");
+    fs::write(&file, "two two").unwrap();
+    fixture.run("index");
+    let job = fixture.run_args(&["job", "add", "--minutes", "15"])["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.run_args(&["job", "run", &job]);
+    // Every JSON answer that carries a time, from the command line and MCP.
+    let answers = [
+        fixture.run("status"),
+        fixture.run_args(&["event", "list", "--limit", "100"]),
+        fixture.run_args(&["job", "list"]),
+        fixture.run_args(&["file", "list", "--fields", "metadata"]),
+        fixture.run_args(&["file", "read", &file_id(&fixture, "notes.txt")]),
+        fixture.run_args(&["run", "show", "1"]),
+        fixture.mcp("status", json!({})),
+        fixture.mcp("list_events", json!({"limit":100})),
+        fixture.mcp("list_jobs", json!({})),
+        fixture.mcp("list_files", json!({"fields":["metadata"]})),
+    ];
+    let mut found = Vec::new();
+    for answer in &answers {
+        times(answer, &mut found);
+    }
+    for (key, text) in &found {
+        assert!(is_rfc3339_utc(text), "{key} is not RFC 3339 in UTC: {text}");
+    }
+    let keys: std::collections::BTreeSet<&str> =
+        found.iter().map(|(key, _)| key.as_str()).collect();
+    // The scan's time, the job's last run, events, and a file's own times.
+    assert_eq!(
+        keys,
+        ["created", "last_finished", "modified", "time"].into()
+    );
+    let status = &answers[0];
+    assert!(is_rfc3339_utc(
+        status["last_scan"]["time"].as_str().unwrap()
+    ));
+    assert!(is_rfc3339_utc(
+        answers[2]["items"][0]["last_finished"].as_str().unwrap()
+    ));
+    assert!(is_rfc3339_utc(
+        status["jobs"][0]["last_finished"].as_str().unwrap()
+    ));
+    // The same instants in text are `YYYY-MM-DD HH:MM:SS`.
+    let text = |words: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_filepnt"))
+            .env("FILEPNT_HOME", fixture.config_dir())
+            .env("FILEPNT_TEST_OS_HOME", fixture.0.join("os"))
+            .env("FILEPNT_TEST_SCHEDULER", fixture.scheduler_dir())
+            .arg("--root")
+            .arg(fixture.0.join("root"))
+            .arg("--db")
+            .arg(fixture.0.join("inventory.sqlite3"))
+            .args(words)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let text_form = |time: &Value| time.as_str().unwrap()[..19].replace('T', " ");
+    let shown = text(&["status"]);
+    assert!(
+        shown.contains(&text_form(&status["last_scan"]["time"])),
+        "{shown}"
+    );
+    let shown = text(&["job", "list"]);
+    assert!(
+        shown.contains(&text_form(&answers[2]["items"][0]["last_finished"])),
+        "{shown}"
+    );
+    let shown = text(&["event", "list", "--limit", "1"]);
+    assert!(
+        shown.contains(&text_form(&answers[1]["items"][0]["time"])),
+        "{shown}"
+    );
+    for shown in [text(&["status"]), text(&["job", "list"])] {
+        assert!(!shown.contains('Z'), "an RFC 3339 time in text: {shown}");
+    }
+}
