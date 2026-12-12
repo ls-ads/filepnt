@@ -32,7 +32,15 @@ Without `--allow-content`, an agent never sees why a file is sensitive.
 
 Known limit: an agent that lists a file before and after it changes can see it become flagged. From that, it can infer that the new contents hold something secret-looking. The reason is still never shown.
 
+A scan reads a file again only when its size, modification time or creation time has changed. An edit that keeps all three, which is rare, is not checked until the file is read.
+
 Files larger than 4 MiB are not read by the scan. Neither are files that only an external converter can read (PDF, images). They are checked when read.
+
+## Paths built from embedded tags
+
+Organizing photos or music can build folder names from tags inside the files: camera make and model, capture date, artist and album. Without `--allow-content`, an agent may not build such a plan, apply it or reverse it. Answers about the plan give counts only, and its events carry no paths.
+
+Known limit: once a plan like this is applied, the tags are in the file names, by the choice of whoever applied it (the person, or an agent granted content). From then on any listing shows those names, and an agent without content sees them as it sees any path.
 
 ## What starting the MCP server writes
 

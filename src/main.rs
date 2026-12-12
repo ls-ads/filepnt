@@ -173,6 +173,8 @@ enum Command {
         target: Target,
         #[command(flatten)]
         batch: tasks::BatchOptions,
+        #[command(flatten)]
+        ask: tasks::Ask,
     },
     /// Record a metadata snapshot of the directory's top level and its changes.
     Index {
@@ -1297,7 +1299,9 @@ fn run() -> Result<()> {
             return Ok(());
         }
         Command::StartIndex { recursive, .. } => inventory.start_index(&actor, recursive)?,
-        Command::Annotate { batch, .. } => tasks::run_batch(&mut inventory, batch, &actor)?,
+        Command::Annotate { batch, ask, .. } => {
+            tasks::run_batch_asking(&mut inventory, batch, ask, &actor)?
+        }
         Command::History { after, limit, .. } => inventory.history(after, limit)?,
         Command::EnvNames { path, .. } => policy::env_names(inventory.root(), &path)?,
         Command::Plans { after, limit, .. } => inventory.plans(after, limit)?,
@@ -1570,6 +1574,8 @@ mod tests {
         "tag_file: cli yes",
         "classify_file: cli plan",
         "classify_file: cli yes",
+        "annotate_files: cli plan",
+        "annotate_files: cli yes",
     ];
 
     fn cli_arguments(command: &clap::Command) -> BTreeSet<String> {

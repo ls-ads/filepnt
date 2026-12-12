@@ -9,8 +9,6 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use std::collections::HashMap;
-
 use rusqlite::OptionalExtension;
 
 use crate::{
@@ -29,6 +27,35 @@ pub struct Inventory {
     pub(crate) agent: bool,
     /// Why an agent's server may not use this inventory, if it may not.
     pub(crate) refusal: Option<&'static str>,
+}
+
+/// Open a database only to read its schema: immutable, so SQLite writes no
+/// journal, WAL or shared-memory file beside it (A17).
+fn read_only(database: &Path) -> Result<Connection> {
+    let mut uri = String::from("file:");
+    let path = database.to_string_lossy();
+    // A canonical Windows path carries a verbatim prefix a URI cannot hold.
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!("//{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+    }
+    .replace('\\', "/");
+    if path.starts_with("//") {
+        // A network share: file://server/share/...
+    } else if !path.starts_with('/') {
+        uri.push('/');
+    }
+    for ch in path.chars() {
+        match ch {
+            '?' | '#' | '%' | ' ' => uri.push_str(&format!("%{:02X}", ch as u32)),
+            _ => uri.push(ch),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Ok(Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?)
 }
 
 #[cfg(unix)]
@@ -173,7 +200,14 @@ impl Inventory {
         let parent = database
             .parent()
             .filter(|path| !path.as_os_str().is_empty());
-        let parent = parent.unwrap_or(Path::new(".")).canonicalize()?;
+        let parent = parent.unwrap_or(Path::new("."));
+        // An agent's start creates no data folder: one that does not exist
+        // yet holds no inventory (A17).
+        let parent = match parent.canonicalize() {
+            Ok(parent) => parent,
+            Err(_) if !upgrade && !parent.exists() => parent.to_path_buf(),
+            Err(error) => return Err(error.into()),
+        };
         let database = parent.join(name);
         if policy::private_storage(&database) {
             bail!("private result storage cannot be used as an inventory database");
@@ -197,7 +231,7 @@ impl Inventory {
         if !upgrade {
             if !database.exists() {
                 refusal = Some("there is no inventory here yet; run `filepnt index` first");
-            } else if crate::annotations::needs_upgrade(&Connection::open(&database)?)? {
+            } else if crate::annotations::needs_upgrade(&read_only(&database)?)? {
                 refusal = Some(
                     "this inventory was made by an earlier filepnt and needs an upgrade an agent may not make; run `filepnt index` first",
                 );
@@ -1063,7 +1097,7 @@ impl Record {
         }
     }
 
-    fn current(&self, vocabulary: &HashMap<String, String>) -> Option<Value> {
+    fn current(&self, vocabulary: &crate::annotations::Vocabulary) -> Option<Value> {
         (self.status() == "current")
             .then(|| {
                 self.annotation
@@ -1073,7 +1107,7 @@ impl Record {
             .flatten()
     }
 
-    fn default_view(&self, vocabulary: &HashMap<String, String>) -> Value {
+    fn default_view(&self, vocabulary: &crate::annotations::Vocabulary) -> Value {
         let annotation = match self.status() {
             "current" => json!({"status":"current","data":self.current(vocabulary)}),
             // A stale annotation still holds the person's text and its
@@ -1085,7 +1119,7 @@ impl Record {
         json!({"file_id":self.id,"path":self.path,"metadata":self.metadata,"annotation":annotation})
     }
 
-    fn compact(&self, vocabulary: &HashMap<String, String>) -> Value {
+    fn compact(&self, vocabulary: &crate::annotations::Vocabulary) -> Value {
         let mut view = json!({"file_id":self.id,"path":self.path,"kind":self.metadata["kind"],
             "modified_date":self.metadata["modified_date"],"status":self.status()});
         if let Some(data) = self.current(vocabulary) {
@@ -1098,7 +1132,7 @@ impl Record {
         view
     }
 
-    fn select(&self, fields: &[String], vocabulary: &HashMap<String, String>) -> Value {
+    fn select(&self, fields: &[String], vocabulary: &crate::annotations::Vocabulary) -> Value {
         let current = self.current(vocabulary);
         let mut view = json!({"file_id":self.id});
         for field in fields {

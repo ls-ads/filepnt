@@ -32,7 +32,24 @@ CREATE TABLE IF NOT EXISTS file_annotations (
 CREATE TABLE IF NOT EXISTS tag_vocabulary (
     tag TEXT PRIMARY KEY,
     label TEXT NOT NULL
+);
+-- Tags whose label the person's own run assigned (convention 13.8).
+CREATE TABLE IF NOT EXISTS tag_vocabulary_person (
+    tag TEXT PRIMARY KEY
 );";
+
+/// Labels for freeform tags, and which of them the person's run assigned.
+pub(crate) struct Vocabulary {
+    pub(crate) labels: HashMap<String, String>,
+    pub(crate) person: std::collections::HashSet<String>,
+}
+
+impl Deref for Vocabulary {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &HashMap<String, String> {
+        &self.labels
+    }
+}
 
 const PRIVATE_STORE: &str = "annotations.sqlite3";
 
@@ -107,11 +124,43 @@ impl Store<'_> {
         Ok(())
     }
 
-    pub(crate) fn vocabulary(&self) -> Result<HashMap<String, String>> {
+    pub(crate) fn vocabulary(&self) -> Result<Vocabulary> {
         let mut statement = self.prepare("SELECT tag, label FROM tag_vocabulary")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let labels = rows.collect::<rusqlite::Result<_>>()?;
+        // A store an agent reads may predate the table: nothing is the
+        // person's mapping then, so hand-written tags show no label.
+        let person = if has_table(self, "tag_vocabulary_person")? {
+            let mut statement = self.prepare("SELECT tag FROM tag_vocabulary_person")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            Default::default()
+        };
+        Ok(Vocabulary { labels, person })
     }
+}
+
+/// Whether a private folder has no annotation store yet while serving an
+/// agent, which creates none: its files are skipped, not refused (A17).
+pub(crate) fn private_store_missing(private_root: &Path) -> bool {
+    crate::folders::is_read_only() && !private_store_exists(private_root)
+}
+
+/// Whether a private folder already has its annotation store.
+pub(crate) fn private_store_exists(private_root: &Path) -> bool {
+    private_root
+        .join(policy::PRIVATE_DIR)
+        .join(PRIVATE_STORE)
+        .exists()
+}
+
+pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
 }
 
 /// Open or create the annotation store inside a private folder's marker.
@@ -135,7 +184,10 @@ pub(crate) fn private_store(private_root: &Path) -> Result<Connection> {
     }
     let db = Connection::open(&path).context("open private annotation store")?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
-    db.execute_batch(STORE_SCHEMA)?;
+    // Only the command line adds tables to the person's store (A17).
+    if !crate::folders::is_read_only() {
+        db.execute_batch(STORE_SCHEMA)?;
+    }
     Ok(db)
 }
 
@@ -273,7 +325,10 @@ pub(crate) fn is_current(data: &Value, metadata: &Value) -> bool {
 
 /// The annotation as shown to callers: without bookkeeping, with standardized
 /// labels resolved from the vocabulary.
-pub(crate) fn public_view(data: &Value, vocabulary: &HashMap<String, String>) -> Value {
+pub(crate) fn public_view(data: &Value, vocabulary: &Vocabulary) -> Value {
+    // A hand-written tag takes only a label the person's run assigned, as the
+    // tag is now, whenever its mapping was made (convention 13.8).
+    let hand_written = by_person(data, "tags");
     let mut view = data.clone();
     if let Some(fields) = view.as_object_mut() {
         fields.remove("observed");
@@ -281,6 +336,7 @@ pub(crate) fn public_view(data: &Value, vocabulary: &HashMap<String, String>) ->
             let labels: BTreeSet<&String> = tags
                 .iter()
                 .filter_map(Value::as_str)
+                .filter(|tag| !hand_written || vocabulary.person.contains(*tag))
                 .filter_map(|tag| vocabulary.get(tag))
                 .collect();
             if !labels.is_empty() {

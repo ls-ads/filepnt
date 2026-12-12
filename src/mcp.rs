@@ -332,7 +332,15 @@ fn without_content(value: &mut Value) {
                 let count = history.len();
                 object.insert("history".into(), json!(count));
             }
-            object.remove("authors");
+            // An annotation's last writer, with which fields are present, can
+            // tell a hand-written field; without content none of it shows.
+            if object.contains_key("authors")
+                || (object.contains_key("version") && object.contains_key("profile"))
+            {
+                for key in ["authors", "actor", "profile", "model"] {
+                    object.remove(key);
+                }
+            }
             // Embedded tags are written by people into the file: content.
             if let Some(Value::Object(format)) = object.get_mut("format") {
                 format.retain(|key, _| !FORMAT_CONTENT_FIELDS.contains(&key.as_str()));
@@ -778,13 +786,19 @@ fn common(
                 None | Some(Value::Null) => json!({}),
                 Some(arguments) => arguments.clone(),
             };
-            let outcome = validate(&tool["inputSchema"], &arguments, "").and_then(|()| {
-                call(
-                    inventory,
-                    &json!({"name":name,"arguments":arguments}),
-                    permissions,
-                )
-            });
+            // A server that may not use its inventory answers every call with
+            // the one sentence naming the command to run, whatever the
+            // arguments (A17).
+            let outcome = match inventory.refusal {
+                Some(refusal) => Err(anyhow::anyhow!(refusal)),
+                None => validate(&tool["inputSchema"], &arguments, "").and_then(|()| {
+                    call(
+                        inventory,
+                        &json!({"name":name,"arguments":arguments}),
+                        permissions,
+                    )
+                }),
+            };
             Ok(match outcome {
                 Ok(mut value) => {
                     let image = value
@@ -820,6 +834,18 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
     let mut needed: Vec<&str> = required_power(name, arguments).into_iter().collect();
     if name == "read_file" && arguments["image"] == true {
         needed.push("--allow-vision");
+    }
+    // Moving files into paths built from embedded tags puts those tags where
+    // any listing shows them: only an agent granted content may (ORG-003).
+    if !p.content
+        && matches!(name, "apply_plan" | "revert_plan")
+        && arguments["plan_id"].as_i64().is_some_and(|plan| {
+            inventory
+                .tag_plans()
+                .is_ok_and(|tagged| tagged.contains(&plan))
+        })
+    {
+        needed.push("--allow-content");
     }
     if let Some(power) = needed.into_iter().find(|power| !granted(p, power)) {
         bail!(

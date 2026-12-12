@@ -3580,10 +3580,14 @@ fn without_content_history_is_a_count() {
     let response = fixture.mcp_response(&[], "list_files", json!({}));
     let files: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        files["items"][0]["annotation"]["data"]["history"], 1,
-        "{files}"
-    );
+    let data = &files["items"][0]["annotation"]["data"];
+    assert_eq!(data["history"], 1, "{files}");
+    for key in ["authors", "actor", "profile", "model"] {
+        assert!(
+            data.get(key).is_none(),
+            "{key} shown without content: {files}"
+        );
+    }
 }
 
 #[test]
@@ -3635,15 +3639,43 @@ fn a_tag_built_plan_shows_no_target_without_content() {
     let fixture = Fixture::new();
     fs::write(fixture.path("photo.tiff"), exif_fixture()).unwrap();
     let plan = fixture.run_args(&["organization", "plan", "--scheme", "photo-camera"]);
+    let id = plan["plan_id"].clone();
+    let bare =
+        |name: &str, arguments: Value| fixture.mcp_response(&["--allow-apply"], name, arguments);
+    // Without content: counts only, and no move into tag-built paths.
+    let shown = bare("show_plan", json!({"plan_id":id}));
+    assert!(shown["result"]["isError"].is_null(), "{shown}");
+    assert!(!shown.to_string().contains("Maker"), "{shown}");
+    let plans = bare("list_plans", json!({}));
+    assert!(!plans.to_string().contains("Maker"), "{plans}");
+    for name in ["apply_plan", "revert_plan"] {
+        let refused = bare(name, json!({"plan_id":id}));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused.to_string().contains("--allow-content"), "{refused}");
+    }
+    assert!(fixture.path("photo.tiff").exists());
+    // With content an agent may apply it; without, the record still hides it.
     let applied = fixture.mcp_response(
-        &["--allow-apply"],
+        &["--allow-apply", "--allow-content"],
         "apply_plan",
-        json!({"plan_id":plan["plan_id"]}),
+        json!({"plan_id":id}),
     );
     assert!(applied["result"]["isError"].is_null(), "{applied}");
-    assert!(!applied.to_string().contains("Maker"), "{applied}");
-    let events = fixture.mcp_response(&[], "list_events", json!({"limit":100}));
+    let events = bare("list_events", json!({"limit":100}));
     assert!(!events.to_string().contains("Maker"), "{events}");
+    let listed: Value =
+        serde_json::from_str(events["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let run = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "moved")
+        .unwrap()["run_id"]
+        .clone();
+    let shown_run = bare("show_run", json!({"run_id":run}));
+    assert!(!shown_run.to_string().contains("Maker"), "{shown_run}");
+    let shown = bare("show_plan", json!({"plan_id":id}));
+    assert!(!shown.to_string().contains("Maker"), "{shown}");
 }
 
 #[test]
@@ -3692,11 +3724,23 @@ fn mcp_creates_no_database_and_no_private_store() {
     fs::create_dir(fixture.path("diary/.filepnt-private")).unwrap();
     fs::write(fixture.path("diary/day.txt"), "a day").unwrap();
     fixture.run_args(&["index", "--recursive"]);
+    // A private folder with no store is skipped; the rest is done.
     let response = fixture.mcp_response(
         &["--allow-content"],
         "standardize_tags",
         json!({"model":"caller"}),
     );
+    assert!(response["result"]["isError"].is_null(), "{response}");
+    let batch = fixture.mcp_response(
+        &["--allow-content"],
+        "annotate_files",
+        json!({"model":"caller","tasks":"summarize","pending":true,"recursive":true}),
+    );
+    assert!(batch["result"]["isError"].is_null(), "{batch}");
+    let batch: Value =
+        serde_json::from_str(batch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch["processed"], 1, "{batch}");
+    assert_eq!(batch["skipped"], 1, "{batch}");
     assert!(
         !fixture
             .path("diary/.filepnt-private/annotations.sqlite3")
@@ -3727,4 +3771,358 @@ fn an_agent_does_not_label_the_persons_tags() {
         json!({"model":"caller"}),
     );
     assert!(!response.to_string().contains("handwritten"), "{response}");
+    let prepared: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(prepared["hand_written_tags_kept"], 1, "{prepared}");
+}
+
+#[test]
+fn mcp_at_the_default_location_creates_no_folder_and_refuses_any_call() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("fresh-home");
+    let mut server = json_command()
+        .env("FILEPNT_HOME", &home)
+        .env("FILEPNT_TEST_OS_HOME", fixture.0.join("os"))
+        .arg("--root")
+        .arg(fixture.path(""))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = server.stdin.take().unwrap();
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}),
+            // Invalid arguments get the same sentence, not a validation error.
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_files","arguments":{"limit":"many"}}}),
+        ] {
+            writeln!(stdin, "{request}").unwrap();
+        }
+    }
+    let served = server.wait_with_output().unwrap();
+    assert!(served.status.success(), "{served:?}");
+    let text = String::from_utf8_lossy(&served.stdout);
+    assert_eq!(
+        text.matches("run `filepnt index` first").count(),
+        2,
+        "{text}"
+    );
+    assert!(!home.exists(), "the server created the data folder");
+}
+
+#[test]
+fn an_upgrade_check_leaves_no_wal_beside_the_inventory() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "a").unwrap();
+    fixture.run("index");
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE content_checked; PRAGMA journal_mode = DELETE;")
+        .unwrap();
+    drop(db);
+    let side = |suffix: &str| fixture.0.join(format!("inventory.sqlite3{suffix}"));
+    for suffix in ["-wal", "-shm"] {
+        assert!(!side(suffix).exists());
+    }
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    drop(db);
+    let refused = fixture.mcp_response(&[], "status", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    for suffix in ["-wal", "-shm"] {
+        assert!(!side(suffix).exists(), "the check left {suffix}");
+    }
+}
+
+#[test]
+fn the_persons_batch_plans_and_asks_before_replacing() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    fs::write(fixture.path("other.txt"), "another note").unwrap();
+    let (port, calls) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    fixture.run("index");
+    let note = fixture.run("file list")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "note.txt")
+        .unwrap()["file_id"]
+        .to_string();
+    let revision = fixture.run_args(&["file", "read", &note])["revision"].clone();
+    assert!(
+        set_from(
+            &fixture,
+            true,
+            &note,
+            &json!({"summary":"By hand.","model":"s","revision":revision})
+        )
+        .status
+        .success()
+    );
+    // A new file after the last scan: --plan must not index it.
+    fs::write(fixture.path("later.txt"), "a later note").unwrap();
+    let annotate = |extra: &[&str]| {
+        let mut run = fixture.command();
+        as_person(&mut run)
+            .args([
+                "file",
+                "annotate",
+                "--model",
+                "fake",
+                "--tasks",
+                "summarize",
+            ])
+            .args(extra);
+        run.output().unwrap()
+    };
+    let plan = annotate(&["--plan"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(
+        plan["replaces_hand_written"][0]["path"], "note.txt",
+        "{plan}"
+    );
+    assert_eq!(
+        plan["replaces_hand_written"][0]["fields"],
+        json!(["summary"])
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !fixture.run("file list").to_string().contains("later.txt"),
+        "--plan indexed"
+    );
+    let declined = annotate(&[]);
+    assert!(!declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stderr).contains("note.txt (summary)"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(annotate(&["--yes"]).status.success());
+    let read = fixture.run_args(&["file", "read", &note]);
+    assert_eq!(
+        read["annotation"]["history"][0]["summary"], "By hand.",
+        "{read}"
+    );
+}
+
+#[test]
+fn a_label_mapped_before_the_person_wrote_the_tag_is_not_theirs() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "first note").unwrap();
+    fs::write(fixture.path("b.txt"), "second note").unwrap();
+    fixture.run("index");
+    let files = fixture.run("file list");
+    let id = |name: &str| {
+        files["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .unwrap()["file_id"]
+            .clone()
+    };
+    let revision =
+        fixture.run_args(&["file", "read", &id("a.txt").to_string()])["revision"].clone();
+    // An agent tags a.txt "beach" and maps it.
+    fixture.mcp(
+        "submit_task",
+        json!({"file_id":id("a.txt"),"task":"tag","revision":revision,"model":"m",
+            "result":{"tags":["beach"]}}),
+    );
+    let prepared = fixture.mcp("standardize_tags", json!({"model":"caller"}));
+    let mapped = fixture.mcp(
+        "submit_task",
+        json!({"task":"standardize_tags","revision":prepared["revision"],"model":"m",
+            "result":{"mapping":{"beach":"Coast"}}}),
+    );
+    assert_eq!(mapped["hand_written_tags_kept"], 0, "{mapped}");
+    // Then the person writes "beach" on b.txt by hand.
+    let b = id("b.txt").to_string();
+    let revision = fixture.run_args(&["file", "read", &b])["revision"].clone();
+    assert!(
+        set_from(
+            &fixture,
+            true,
+            &b,
+            &json!({"tags":["beach"],"model":"s","revision":revision})
+        )
+        .status
+        .success()
+    );
+    let listed = fixture.mcp("list_files", json!({}));
+    let annotation = |name: &str| {
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .unwrap()["annotation"]["data"]
+            .clone()
+    };
+    assert_eq!(annotation("a.txt")["standardized_tags"], json!(["Coast"]));
+    assert!(
+        annotation("b.txt")["standardized_tags"].is_null(),
+        "{listed}"
+    );
+    // The person's own run labels it, and then it is theirs.
+    let mut prepare = fixture.command();
+    let prepared = as_person(&mut prepare)
+        .args(["tag", "standardize", "--model", "caller"])
+        .output()
+        .unwrap();
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    assert_eq!(prepared["context"]["tags"], json!(["beach"]), "{prepared}");
+    let input = fixture.0.join("mapping.json");
+    fs::write(
+        &input,
+        json!({"revision":prepared["revision"],"model":"s","result":{"mapping":{"beach":"Shore"}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut submit = fixture.command();
+    let submitted = as_person(&mut submit)
+        .args(["task", "submit", "--task", "standardize_tags", "--file"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(submitted.status.success(), "{submitted:?}");
+    let listed = fixture.mcp("list_files", json!({}));
+    assert!(listed.to_string().contains("Shore"), "{listed}");
+}
+
+#[test]
+fn a_script_is_guarded_in_submit_standardize_and_batch() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    fixture.run("index");
+    let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
+    assert!(
+        set_from(
+            &fixture,
+            true,
+            "1",
+            &json!({"summary":"By hand.","tags":["mine"],"model":"s","revision":revision})
+        )
+        .status
+        .success()
+    );
+    let script = |args: &[&str], input: Option<&Value>| {
+        let mut command = fixture.command();
+        command
+            .env_remove("FILEPNT_TEST_TERMINAL")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(input) = input {
+            writeln!(stdin, "{input}").unwrap();
+        }
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    };
+    let submitted = script(
+        &["task", "submit", "1", "--task", "summarize"],
+        Some(&json!({"revision":revision,"model":"m","result":{"summary":"Scripted."}})),
+    );
+    assert!(!submitted.status.success(), "{submitted:?}");
+    assert!(String::from_utf8_lossy(&submitted.stderr).contains("--file PATH"));
+    let standardized = script(&["tag", "standardize", "--model", "fake"], None);
+    assert!(standardized.status.success(), "{standardized:?}");
+    let standardized: Value = serde_json::from_slice(&standardized.stdout).unwrap();
+    assert_eq!(standardized["hand_written_tags_kept"], 1, "{standardized}");
+    // The batch runs, and the person's field fails for the script.
+    let batch = script(
+        &[
+            "file",
+            "annotate",
+            "--model",
+            "fake",
+            "--tasks",
+            "summarize",
+        ],
+        None,
+    );
+    let batch: Value = serde_json::from_slice(&batch.stdout).unwrap();
+    assert_eq!(batch["items"][0]["status"], "failed", "{batch}");
+    let read = fixture.run_args(&["file", "read", "1"]);
+    assert_eq!(read["annotation"]["summary"], "By hand.", "{read}");
+}
+
+#[test]
+fn detected_and_marked_files_look_alike_everywhere() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("credentials.json"), "{}").unwrap();
+    fs::write(fixture.path("notes.txt"), "token = fixturevalue123").unwrap();
+    fs::write(fixture.path("plain.txt"), "nothing here").unwrap();
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    fixture.run("index");
+    let agent = |name: &str, arguments: Value| {
+        let response = fixture.mcp_response(&["--allow-annotate"], name, arguments);
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let listed = agent("list_files", json!({}));
+    let entry = |name: &str| {
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == name)
+            .unwrap()
+            .clone()
+    };
+    let keys =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    let (marked, detected) = (entry("credentials.json"), entry("notes.txt"));
+    assert_eq!(keys(&marked), keys(&detected));
+    assert_eq!(keys(&marked["metadata"]), keys(&detected["metadata"]));
+    assert_eq!(marked["metadata"]["sensitive"], true);
+    assert_eq!(detected["metadata"]["sensitive"], true);
+    assert_eq!(marked["annotation"], detected["annotation"]);
+    // Reading either gives the same answer but for the file's id.
+    let read = |entry: &Value| {
+        let response = fixture.mcp_response(
+            &["--allow-annotate"],
+            "summarize_file",
+            json!({"file_id":entry["file_id"],"model":"fake","skip_indexing":true}),
+        );
+        let mut answer: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        answer.as_object_mut().unwrap().remove("file_id");
+        answer
+    };
+    assert_eq!(read(&marked), read(&detected));
+    // A batch skips both alike.
+    let batch = agent(
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","skip_indexing":true}),
+    );
+    assert_eq!(batch["items"].as_array().unwrap().len(), 1, "{batch}");
+    let status = agent("status", json!({}));
+    assert_eq!(status["annotations"]["sensitive"], 2, "{status}");
+    let events = agent("list_events", json!({"limit":100}));
+    assert!(!events.to_string().contains("detected"), "{events}");
+    let added: Vec<&Value> = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "added" && event["path"] != "plain.txt")
+        .collect();
+    assert_eq!(added.len(), 2, "{events}");
+    assert_eq!(keys(&added[0]["after"]), keys(&added[1]["after"]));
 }

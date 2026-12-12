@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    annotations::{self, Privacy, Store},
+    annotations::{self, Privacy, Store, Vocabulary},
     content,
     inventory::Inventory,
     model_client::ModelClient,
@@ -49,6 +49,8 @@ struct Snapshot {
     private: BTreeMap<PathBuf, BTreeSet<String>>,
     /// Tags the person wrote by hand, left out for an agent or a script.
     held: usize,
+    /// Tags the person wrote by hand, in every view.
+    hand_written: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -77,6 +79,14 @@ impl Snapshot {
             };
             let absolute = inventory.root().join(&path);
             let private_root = privacy.file_root(&absolute)?;
+            // A private folder with no store yet has no tags to map, and an
+            // agent creates none there.
+            if private_root
+                .as_deref()
+                .is_some_and(annotations::private_store_missing)
+            {
+                continue;
+            }
             let stored = match &private_root {
                 None => Store::Main(&inventory.db).get(&identity)?,
                 Some(root) => {
@@ -96,22 +106,31 @@ impl Snapshot {
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(str::to_owned);
-            if guarded && annotations::by_person(&data, "tags") {
-                hand_written.extend(tags);
-                continue;
+            let tags: Vec<String> = tags.collect();
+            if annotations::by_person(&data, "tags") {
+                hand_written.extend(tags.iter().cloned());
+                if guarded {
+                    continue;
+                }
             }
+            let tags = tags.into_iter();
             match private_root {
                 None => public.extend(tags),
                 Some(root) => private.entry(root).or_default().extend(tags),
             }
         }
-        for tags in std::iter::once(&mut public).chain(private.values_mut()) {
-            tags.retain(|tag| !hand_written.contains(tag));
+        let mut held = 0;
+        if guarded {
+            for tags in std::iter::once(&mut public).chain(private.values_mut()) {
+                tags.retain(|tag| !hand_written.contains(tag));
+            }
+            held = hand_written.len();
         }
         Ok(Self {
             public,
             private,
-            held: hand_written.len(),
+            held,
+            hand_written,
         })
     }
 }
@@ -174,12 +193,21 @@ pub(crate) fn prompt() -> (&'static str, Value) {
     )
 }
 
-fn pending(tags: &BTreeSet<String>, vocabularies: &[&HashMap<String, String>]) -> BTreeSet<String> {
+/// Tags without a label yet. For the person's run (`remap`), also the
+/// tags they wrote by hand whose label their own run has not assigned.
+fn pending(
+    tags: &BTreeSet<String>,
+    vocabularies: &[&HashMap<String, String>],
+    remap: Option<(&BTreeSet<String>, &Vocabulary)>,
+) -> BTreeSet<String> {
     tags.iter()
         .filter(|tag| {
             !vocabularies
                 .iter()
                 .any(|vocabulary| vocabulary.contains_key(*tag))
+                || remap.is_some_and(|(hand_written, own)| {
+                    hand_written.contains(*tag) && !own.person.contains(*tag)
+                })
         })
         .cloned()
         .collect()
@@ -193,7 +221,12 @@ fn labels(vocabularies: &[&HashMap<String, String>]) -> BTreeSet<String> {
 }
 
 /// Validate a mapping for exactly this batch and record it.
-fn record(db: &Connection, batch: &Batch, mapping: &BTreeMap<String, String>) -> Result<()> {
+fn record(
+    db: &Connection,
+    batch: &Batch,
+    mapping: &BTreeMap<String, String>,
+    person: bool,
+) -> Result<()> {
     ensure!(
         mapping
             .keys()
@@ -217,6 +250,17 @@ fn record(db: &Connection, batch: &Batch, mapping: &BTreeMap<String, String>) ->
             ON CONFLICT(tag) DO UPDATE SET label=excluded.label",
             params![tag, label],
         )?;
+        // Whose run assigned this label, for hand-written tags (13.8).
+        if annotations::has_table(&tx, "tag_vocabulary_person")? {
+            if person {
+                tx.execute(
+                    "INSERT OR IGNORE INTO tag_vocabulary_person(tag) VALUES (?1)",
+                    [tag],
+                )?;
+            } else {
+                tx.execute("DELETE FROM tag_vocabulary_person WHERE tag=?1", [tag])?;
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -229,6 +273,7 @@ fn map_all(
     tags: &BTreeSet<String>,
     shared: Option<&HashMap<String, String>>,
     budget_tokens: Option<u64>,
+    remap: Option<&BTreeSet<String>>,
 ) -> Result<usize> {
     let (instruction, _) = prompt();
     let mut mapped = 0;
@@ -237,9 +282,11 @@ fn map_all(
             return Ok(mapped);
         }
         let own = Store::Main(target).vocabulary()?;
-        let vocabularies: Vec<&HashMap<String, String>> =
-            shared.into_iter().chain(std::iter::once(&own)).collect();
-        let pending = pending(tags, &vocabularies);
+        let vocabularies: Vec<&HashMap<String, String>> = shared
+            .into_iter()
+            .chain(std::iter::once(&own.labels))
+            .collect();
+        let pending = pending(tags, &vocabularies, remap.map(|tags| (tags, &own)));
         if pending.is_empty() {
             return Ok(mapped);
         }
@@ -247,7 +294,7 @@ fn map_all(
         let result = client.complete_json(instruction, &batch.context(), 4096)?;
         let Mapping { mapping } = serde_json::from_value(result)
             .map_err(|_| anyhow::anyhow!("model returned an invalid tag mapping"))?;
-        record(target, &batch, &mapping)?;
+        record(target, &batch, &mapping, remap.is_some())?;
         mapped += batch.tags.len();
     }
 }
@@ -259,18 +306,24 @@ pub(crate) fn run(
     actor: &str,
 ) -> Result<Value> {
     crate::tasks::check_budget(budget_tokens)?;
-    let snapshot = Snapshot::read(inventory, !annotations::is_person(actor))?;
+    let person = annotations::is_person(actor);
+    let snapshot = Snapshot::read(inventory, !person)?;
+    let remap = person.then_some(&snapshot.hand_written);
     let public_vocabulary = Store::Main(&inventory.db).vocabulary()?;
     if model == models::CALLER {
-        let pending = pending(&snapshot.public, &[&public_vocabulary]);
+        let pending = pending(
+            &snapshot.public,
+            &[&public_vocabulary.labels],
+            remap.map(|tags| (tags, &public_vocabulary)),
+        );
         let private_skipped = !snapshot.private.is_empty();
         if pending.is_empty() {
             return Ok(
-                json!({"status":"current","labels":labels(&[&public_vocabulary]).len(),
+                json!({"status":"current","labels":labels(&[&public_vocabulary.labels]).len(),
                 "private_tags_skipped":private_skipped,"hand_written_tags_kept":snapshot.held}),
             );
         }
-        let batch = Batch::next(&pending, &labels(&[&public_vocabulary]));
+        let batch = Batch::next(&pending, &labels(&[&public_vocabulary.labels]));
         let (instruction, schema) = prompt();
         return Ok(json!({"status":"prepared","revision":batch.revision(),
             "prompt":instruction,"context":batch.context(),"output_schema":schema,
@@ -286,6 +339,7 @@ pub(crate) fn run(
         &snapshot.public,
         None,
         budget_tokens,
+        remap,
     )?;
     let mut private = Value::Null;
     if !snapshot.private.is_empty() {
@@ -296,8 +350,9 @@ pub(crate) fn run(
                     &client,
                     &annotations::private_store(root)?,
                     tags,
-                    Some(&shared),
+                    Some(&shared.labels),
                     budget_tokens,
+                    remap,
                 )?;
             }
             json!("recorded")
@@ -305,15 +360,19 @@ pub(crate) fn run(
             json!("skipped; private tags need a private model")
         };
     }
-    let budget_reached = budget_tokens.is_some_and(|budget| client.tokens_used() >= budget)
-        && !pending(
+    let budget_reached = budget_tokens.is_some_and(|budget| client.tokens_used() >= budget) && {
+        let now = Store::Main(&inventory.db).vocabulary()?;
+        !pending(
             &snapshot.public,
-            &[&Store::Main(&inventory.db).vocabulary()?],
+            &[&now.labels],
+            remap.map(|tags| (tags, &now)),
         )
-        .is_empty();
+        .is_empty()
+    };
     let result = json!({"status":if budget_reached { "budget_reached" } else { "recorded" },
         "tokens_used":client.tokens_used(),"public_tags_mapped":public,
-        "labels":labels(&[&Store::Main(&inventory.db).vocabulary()?]).len(),"private":private});
+        "labels":labels(&[&Store::Main(&inventory.db).vocabulary()?.labels]).len(),"private":private,
+        "hand_written_tags_kept":snapshot.held});
     let mut recorded = result.clone();
     recorded["model"] = json!(client.model_id());
     recorded["profile"] = json!(profile.name);
@@ -331,16 +390,22 @@ pub(crate) fn submit(inventory: &Inventory, submission: Submission, actor: &str)
         "model must name the model that produced the mapping, in at most 128 bytes"
     );
     let _lock = inventory.writer_lock()?;
-    let snapshot = Snapshot::read(inventory, !annotations::is_person(actor))?;
+    let person = annotations::is_person(actor);
+    let snapshot = Snapshot::read(inventory, !person)?;
     let vocabulary = Store::Main(&inventory.db).vocabulary()?;
-    let pending = pending(&snapshot.public, &[&vocabulary]);
-    let batch = Batch::next(&pending, &labels(&[&vocabulary]));
+    let pending = pending(
+        &snapshot.public,
+        &[&vocabulary.labels],
+        person.then_some((&snapshot.hand_written, &vocabulary)),
+    );
+    let batch = Batch::next(&pending, &labels(&[&vocabulary.labels]));
     ensure!(
         !batch.tags.is_empty() && batch.revision() == submission.revision,
         "inventory tags changed; prepare a new standardization task"
     );
-    record(&inventory.db, &batch, &submission.result.mapping)?;
-    let result = json!({"status":"recorded","tags":batch.tags.len(),"remaining":batch.remaining});
+    record(&inventory.db, &batch, &submission.result.mapping, person)?;
+    let result = json!({"status":"recorded","tags":batch.tags.len(),"remaining":batch.remaining,
+        "hand_written_tags_kept":snapshot.held});
     let mut recorded = result.clone();
     recorded["model"] = json!(submission.model);
     recorded["profile"] = json!(models::CALLER);

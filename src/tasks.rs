@@ -429,6 +429,97 @@ pub(crate) fn run(
     process(inventory, file, &tasks, &mut runner, actor)
 }
 
+/// Ask the person at the terminal before replacing what they wrote by hand.
+fn confirm(what: &str) -> Result<()> {
+    use std::io::Write;
+    eprint!(
+        "this run replaces what you wrote by hand: {what}. It is kept as history. Replace it? [y/N] "
+    );
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    ensure!(
+        matches!(answer.trim(), "y" | "Y" | "yes"),
+        "nothing changed; pass --yes to replace the hand-written fields without asking"
+    );
+    Ok(())
+}
+
+/// `annotate` from the command line: as `run_asking`, over the folder. With
+/// `--plan` it lists, per file, the hand-written fields the batch would
+/// replace and changes nothing; at a terminal it asks first unless `--yes`.
+pub(crate) fn run_batch_asking(
+    inventory: &mut Inventory,
+    batch: BatchOptions,
+    ask: Ask,
+    actor: &str,
+) -> Result<Value> {
+    let model = batch.options.model.clone();
+    if model == models::CALLER || ask.yes || !(ask.plan || actor == "cli:terminal") {
+        ensure!(
+            !ask.plan || model != models::CALLER,
+            "--plan needs --model NAME"
+        );
+        return run_batch(inventory, batch, actor);
+    }
+    if !ask.plan {
+        refresh(inventory, &batch.options, actor)?;
+    }
+    let wanted = fields(&batch.tasks);
+    let files: Vec<(i64, String, String)> = {
+        let mut statement = inventory
+            .db
+            .prepare("SELECT id, path, metadata FROM files WHERE root=?1 ORDER BY id")?;
+        statement
+            .query_map([&inventory.root_key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut replaced = Vec::new();
+    for (file, path, metadata) in files {
+        let metadata: Value = serde_json::from_str(&metadata)?;
+        if (!batch.options.recursive && Path::new(&path).components().count() != 1)
+            || metadata["sensitive"] == true
+            || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
+        {
+            continue;
+        }
+        let fields = inventory.hand_written(file, &wanted)?;
+        if !fields.is_empty() {
+            replaced.push(json!({"file_id":file,"path":path,"fields":fields}));
+        }
+    }
+    if ask.plan {
+        return Ok(
+            json!({"status":"planned","tasks":batch.tasks.name(),"model":model,
+            "replaces_hand_written":replaced}),
+        );
+    }
+    if !replaced.is_empty() {
+        let list: Vec<String> = replaced
+            .iter()
+            .map(|item| {
+                let fields: Vec<&str> = item["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                format!(
+                    "{} ({})",
+                    item["path"].as_str().unwrap_or_default(),
+                    fields.join(", ")
+                )
+            })
+            .collect();
+        confirm(&list.join("; "))?;
+    }
+    let mut batch = batch;
+    batch.options.skip_indexing = true;
+    run_batch(inventory, batch, actor)
+}
+
 /// The annotation fields these tasks write.
 fn fields(tasks: &Tasks) -> Vec<&'static str> {
     tasks
@@ -461,7 +552,10 @@ pub(crate) fn run_asking(
         );
         return run(inventory, target, tasks, options, actor);
     }
-    refresh(inventory, &options, actor)?;
+    // --plan changes nothing at all: it uses the index as it is.
+    if !ask.plan {
+        refresh(inventory, &options, actor)?;
+    }
     let file = target.resolve(inventory)?;
     let replaced = inventory.hand_written(file, &fields(&tasks))?;
     if ask.plan {
@@ -471,18 +565,7 @@ pub(crate) fn run_asking(
         );
     }
     if !replaced.is_empty() {
-        use std::io::Write;
-        eprint!(
-            "this run replaces what you wrote by hand: {}. It is kept as history. Replace it? [y/N] ",
-            replaced.join(", ")
-        );
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        ensure!(
-            matches!(answer.trim(), "y" | "Y" | "yes"),
-            "nothing changed; pass --yes to replace the hand-written fields without asking"
-        );
+        confirm(&replaced.join(", "))?;
     }
     let options = Options {
         skip_indexing: true,
@@ -534,6 +617,16 @@ pub(crate) fn run_batch(
         if (!batch.options.recursive && path.components().count() != 1)
             || metadata["sensitive"] == true
             || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
+        {
+            skipped += 1;
+            continue;
+        }
+        // An agent creates no store in a private folder: its files are
+        // skipped and the rest are done (A17).
+        if privacy
+            .file_root(&inventory.root.join(path))?
+            .as_deref()
+            .is_some_and(annotations::private_store_missing)
         {
             skipped += 1;
             continue;

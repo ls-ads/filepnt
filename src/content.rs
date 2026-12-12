@@ -676,6 +676,14 @@ impl Inventory {
         let (path, metadata) = self.indexed_path(file)?;
         let path = Path::new(&path);
         let mut privacy = annotations::Privacy::default();
+        // Looking creates nothing: a private folder without a store has no
+        // hand-written fields.
+        if privacy
+            .file_root(&self.root.join(path))?
+            .is_some_and(|root| !annotations::private_store_exists(&root))
+        {
+            return Ok(Vec::new());
+        }
         let store = self.store_for(&mut privacy, path)?;
         let identity = annotations::identity(&metadata)?;
         let revision = fs_scope::revision(&self.root, path)?;

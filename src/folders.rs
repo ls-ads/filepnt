@@ -80,7 +80,10 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
     } else {
         lower_case(&directory);
     }
-    fs::create_dir_all(&directory).context("create the per-user filepnt data folder")?;
+    // Starting the MCP server creates nothing of the person's (A17).
+    if !is_read_only() {
+        fs::create_dir_all(&directory).context("create the per-user filepnt data folder")?;
+    }
     Ok(directory)
 }
 
