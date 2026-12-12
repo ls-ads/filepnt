@@ -712,22 +712,24 @@ impl Inventory {
         let store = self.store_for(&mut privacy, path)?;
         let identity = annotations::identity(&metadata)?;
         let revision = fs_scope::revision(&self.root, path)?;
-        Ok(match store.get(&identity)? {
-            Some((stored, data)) => {
-                // For a later revision, what carries forward (AUG-007).
-                let data = if stored == revision {
-                    data
-                } else {
-                    annotations::carry_forward(&data)
-                };
-                fields
-                    .iter()
-                    .copied()
-                    .filter(|field| annotations::by_person(&data, field))
-                    .collect()
-            }
-            None => Vec::new(),
-        })
+        Ok(
+            match store.find(&identity, &self.root.join(path), &revision)? {
+                Some((_, stored, data)) => {
+                    // For a later revision, what carries forward (AUG-007).
+                    let data = if stored == revision {
+                        data
+                    } else {
+                        annotations::carry_forward(&data)
+                    };
+                    fields
+                        .iter()
+                        .copied()
+                        .filter(|field| annotations::by_person(&data, field))
+                        .collect()
+                }
+                None => Vec::new(),
+            },
+        )
     }
 
     pub(crate) fn merge_annotation(
@@ -780,11 +782,14 @@ impl Inventory {
         if fs_scope::revision(&self.root, path)? != revision {
             bail!("annotation revision is stale or invalid");
         }
-        let mut data = match store.get(&identity)? {
-            Some((stored, data)) if stored == revision => data,
+        let absolute = self.root.join(path);
+        let found = store.find(&identity, &absolute, &revision)?;
+        let earlier_identity = found.as_ref().map(|(earlier, _, _)| earlier.clone());
+        let mut data = match found {
+            Some((_, stored, data)) if stored == revision => data,
             // A new revision starts again, but what the person wrote for the
             // earlier one carries forward as theirs (AUG-007).
-            Some((_, earlier)) => annotations::carry_forward(&earlier),
+            Some((_, _, earlier)) => annotations::carry_forward(&earlier),
             None => json!({}),
         };
         // Each change to a revision's annotation counts one version; a new
@@ -874,7 +879,13 @@ impl Inventory {
             "observed".into(),
             json!({"bytes":file_metadata.len(),"modified_ns":crate::inventory::timestamp(file_metadata.modified())}),
         );
-        store.put(&identity, &revision, &data)?;
+        store.put_at(
+            &identity,
+            &absolute,
+            &revision,
+            &data,
+            earlier_identity.as_deref(),
+        )?;
         self.db.execute(
             "INSERT INTO events(root,actor,kind,path) VALUES (?1,?2,'annotated',?3)",
             params![self.root_key, actor, path.to_string_lossy()],

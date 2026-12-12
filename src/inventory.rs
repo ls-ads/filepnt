@@ -345,6 +345,7 @@ impl Inventory {
         db.execute_batch(crate::annotations::STORE_SCHEMA)?;
         // Only the CLI migrates (MCP-002); an agent's open found nothing to do.
         if upgrade {
+            crate::annotations::add_path_column(&db)?;
             crate::annotations::migrate(&db)?;
         }
         let root_key = path_key(&root);

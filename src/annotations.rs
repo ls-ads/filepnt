@@ -98,9 +98,111 @@ impl Deref for Store<'_> {
     }
 }
 
+/// A stored record: identity, revision, data and path.
+type Row = (String, String, String, Option<String>);
+
 impl Store<'_> {
     pub(crate) fn is_private(&self) -> bool {
         matches!(self, Self::Private(_))
+    }
+
+    /// The record for the file at `path` (an absolute path) whose current
+    /// revision is `revision`, and the identity it is stored under. A record
+    /// under the file's identity counts only when its path or its content
+    /// agrees, so a reused identity never brings an unrelated file's fields.
+    /// A file with a new identity takes the record kept for its path (an
+    /// editor's save, a delete and re-create), or a record of the same
+    /// content whose file is gone (a move a rename cannot make) (AUG-007).
+    pub(crate) fn find(
+        &self,
+        identity: &str,
+        path: &Path,
+        revision: &str,
+    ) -> Result<Option<(String, String, Value)>> {
+        if !has_column(self, "file_annotations", "path")? {
+            return Ok(self
+                .get(identity)?
+                .map(|(stored, data)| (identity.to_owned(), stored, data)));
+        }
+        let path = path_text(path);
+        let hash = content_hash(revision);
+        let row = |sql: &str, value: &str| -> Result<Vec<Row>> {
+            let mut statement = self.prepare(sql)?;
+            let rows = statement.query_map([value], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let decode = |(identity, revision, data, _): Row| {
+            Ok::<_, anyhow::Error>(Some((identity, revision, serde_json::from_str(&data)?)))
+        };
+        let columns = "SELECT identity, revision, data, path FROM file_annotations";
+        if let Some(found) = row(&format!("{columns} WHERE identity=?1"), identity)?
+            .into_iter()
+            .next()
+        {
+            // A record from before paths were kept agrees as it did.
+            if found.3.is_none()
+                || found.3.as_deref() == Some(path.as_str())
+                || content_hash(&found.1) == hash
+            {
+                return decode(found);
+            }
+        }
+        if let Some(found) = row(
+            &format!("{columns} WHERE path=?1 ORDER BY recorded DESC, rowid DESC"),
+            &path,
+        )?
+        .into_iter()
+        .next()
+        {
+            return decode(found);
+        }
+        if !hash.is_empty() {
+            for found in row(
+                &format!("{columns} WHERE substr(revision, -64)=?1 ORDER BY recorded DESC"),
+                hash,
+            )? {
+                if found
+                    .3
+                    .as_deref()
+                    .is_some_and(|old| !Path::new(old).exists())
+                {
+                    return decode(found);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Store `data` for the file at `path` under `identity`; a record found
+    /// under another identity (`earlier`) moves to it.
+    pub(crate) fn put_at(
+        &self,
+        identity: &str,
+        path: &Path,
+        revision: &str,
+        data: &Value,
+        earlier: Option<&str>,
+    ) -> Result<()> {
+        if !has_column(self, "file_annotations", "path")? {
+            return self.put(identity, revision, data);
+        }
+        if let Some(earlier) = earlier.filter(|earlier| *earlier != identity) {
+            self.execute("DELETE FROM file_annotations WHERE identity=?1", [earlier])?;
+        }
+        // One record per path: an older one there is the same file's.
+        self.execute(
+            "DELETE FROM file_annotations WHERE path=?1 AND identity<>?2",
+            params![path_text(path), identity],
+        )?;
+        self.execute(
+            "INSERT INTO file_annotations(identity, revision, data, path) VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(identity) DO UPDATE SET revision=excluded.revision,
+                data=excluded.data, path=excluded.path, recorded=CURRENT_TIMESTAMP",
+            params![identity, revision, data.to_string(), path_text(path)],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn get(&self, identity: &str) -> Result<Option<(String, Value)>> {
@@ -155,6 +257,34 @@ pub(crate) fn private_store_exists(private_root: &Path) -> bool {
         .exists()
 }
 
+/// The content hash a revision ends with.
+pub(crate) fn content_hash(revision: &str) -> &str {
+    revision.rsplit(':').next().unwrap_or_default()
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?)
+}
+
+/// Give an annotation store the `path` column records keep (AUG-007).
+pub(crate) fn add_path_column(db: &Connection) -> Result<()> {
+    if !has_column(db, "file_annotations", "path")? {
+        db.execute_batch("ALTER TABLE file_annotations ADD COLUMN path TEXT;")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS file_annotations_path ON file_annotations(path);",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -187,6 +317,7 @@ pub(crate) fn private_store(private_root: &Path) -> Result<Connection> {
     // Only the command line adds tables to the person's store (A17).
     if !crate::folders::is_read_only() {
         db.execute_batch(STORE_SCHEMA)?;
+        add_path_column(&db)?;
     }
     Ok(db)
 }
@@ -386,6 +517,9 @@ pub(crate) fn needs_upgrade(db: &Connection) -> Result<bool> {
             return Ok(true);
         }
     }
+    if table("file_annotations")? && !has_column(db, "file_annotations", "path")? {
+        return Ok(true);
+    }
     if table("events")?
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",
@@ -437,7 +571,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
                 Ok(None) => Store::Main(&tx),
                 Err(_) => continue,
             };
-            store.put(&identity, &revision, &data)?;
+            store.put_at(&identity, &absolute, &revision, &data, None)?;
         }
         drop(rows);
         drop(statement);
@@ -516,20 +650,22 @@ pub(crate) fn make_public(inventory: &Inventory) -> Result<Value> {
         let tx = inventory.db.unchecked_transaction()?;
         {
             let mut rows =
-                store.prepare("SELECT identity, revision, data FROM file_annotations")?;
+                store.prepare("SELECT identity, revision, data, path FROM file_annotations")?;
             let rows = rows.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })?;
             for row in rows {
-                let (identity, revision, data) = row?;
+                let (identity, revision, data, path) = row?;
                 moved += tx.execute(
-                    "INSERT INTO file_annotations(identity,revision,data) VALUES (?1,?2,?3)
-                    ON CONFLICT(identity) DO UPDATE SET revision=excluded.revision, data=excluded.data",
-                    params![identity, revision, data],
+                    "INSERT INTO file_annotations(identity,revision,data,path) VALUES (?1,?2,?3,?4)
+                    ON CONFLICT(identity) DO UPDATE SET revision=excluded.revision,
+                        data=excluded.data, path=excluded.path",
+                    params![identity, revision, data, path],
                 )?;
             }
             let mut labels = store.prepare("SELECT tag, label FROM tag_vocabulary")?;
@@ -567,6 +703,40 @@ pub(crate) fn make_public(inventory: &Inventory) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reused identity does not bring an unrelated file's fields: a record
+    /// under the identity counts only when its path or content agrees.
+    #[test]
+    fn a_reused_identity_needs_its_path_or_content_to_agree() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(STORE_SCHEMA).unwrap();
+        add_path_column(&db).unwrap();
+        let store = Store::Main(&db);
+        let hash = |c: char| c.to_string().repeat(64);
+        let first = std::env::temp_dir().join("filepnt-reuse-first.txt");
+        let other = std::env::temp_dir().join("filepnt-reuse-other.txt");
+        let data = json!({"summary":"Mine.","authors":{"summary":{"actor":"cli:terminal"}}});
+        store
+            .put_at(
+                "7:42",
+                &first,
+                &format!("7:42:5:1.0:{}", hash('a')),
+                &data,
+                None,
+            )
+            .unwrap();
+        // Another file, at another path with other content, now has 7:42.
+        let unrelated = format!("7:42:9:2.0:{}", hash('b'));
+        assert!(store.find("7:42", &other, &unrelated).unwrap().is_none());
+        // The same identity at the same path is the same file, edited.
+        assert!(store.find("7:42", &first, &unrelated).unwrap().is_some());
+        // Or the same content under the identity at another path.
+        let same = format!("7:42:5:3.0:{}", hash('a'));
+        assert!(store.find("7:42", &other, &same).unwrap().is_some());
+        // A new identity at the record's path takes the record.
+        let found = store.find("8:1", &first, &unrelated).unwrap().unwrap();
+        assert_eq!(found.0, "7:42");
+    }
 
     /// A store from before the person's marks: its labels are no one's, so a
     /// hand-written tag shows none, and mapping into it still works.

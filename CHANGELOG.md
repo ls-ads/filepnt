@@ -8,6 +8,7 @@
 
 ### Changed
 
+- The person's annotation fields follow the file when it gets a new identity: an editor's save that writes a new file and renames it over the old one, a delete and re-create at the same path, and a move a rename cannot make (matched by content). A record under a file's identity counts only when its path or content agrees, so a reused identity brings no other file's fields. Annotation stores gain a `path` column; an inventory without it needs `filepnt index` before `filepnt mcp` serves it.
 - On Windows, `install mcp-claude-code --run` also finds Claude Code installed by npm as `claude.cmd`. It looks for the host only in PATH folders given as absolute paths, never in the current folder, filepnt's own folder or a relative PATH entry.
 - Fields the person wrote carry forward to a file's next revision as theirs: no agent or model run replaces them until the person changes or clears them, and `--plan` lists them as it does for one revision.
 - A batch the person confirmed at a terminal replaces only the hand-written fields they were shown, whatever files a skipped one lets it reach; others are left and counted in `kept_unconfirmed`.

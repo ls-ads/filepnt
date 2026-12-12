@@ -1724,3 +1724,76 @@ fn the_endpoint_is_reached_directly_and_its_redirects_are_not_followed() {
         "a redirect was followed"
     );
 }
+
+/// How a file at a path comes to have a new identity.
+#[derive(Clone, Copy, Debug)]
+enum Replaced {
+    /// An editor writes a new file and renames it over the old one.
+    AtomicSave,
+    /// The file is deleted and written again.
+    Recreated,
+    /// The file moves where a rename cannot take it: copied, then removed.
+    MovedAcrossVolumes,
+}
+
+#[test]
+fn the_persons_fields_follow_the_file_through_a_new_identity() {
+    for how in [
+        Replaced::AtomicSave,
+        Replaced::Recreated,
+        Replaced::MovedAcrossVolumes,
+    ] {
+        let fixture = Fixture::new();
+        fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+        fs::create_dir(fixture.path("elsewhere")).unwrap();
+        let (port, _) = fake_model();
+        fixture.write_config(&format!(
+            "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+            folder_key(&fixture.path(""))
+        ));
+        fixture.run("index");
+        let id = id_of(&fixture, "note.txt").to_string();
+        let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+        set_by_hand(
+            &fixture,
+            &id,
+            json!({"summary":"Written by hand.","tags":["mine"],"model":"s","revision":revision}),
+        );
+        let path = match how {
+            Replaced::AtomicSave => {
+                fs::write(fixture.path("note.txt.tmp"), "a plain note, saved again").unwrap();
+                fs::rename(fixture.path("note.txt.tmp"), fixture.path("note.txt")).unwrap();
+                "note.txt"
+            }
+            Replaced::Recreated => {
+                fs::remove_file(fixture.path("note.txt")).unwrap();
+                fixture.run("index");
+                fs::write(fixture.path("note.txt"), "a plain note, written again").unwrap();
+                "note.txt"
+            }
+            Replaced::MovedAcrossVolumes => {
+                fs::copy(fixture.path("note.txt"), fixture.path("elsewhere/note.txt")).unwrap();
+                fs::remove_file(fixture.path("note.txt")).unwrap();
+                "elsewhere/note.txt"
+            }
+        };
+        fixture.run_args(&["index", "--recursive"]);
+        let id = id_of(&fixture, path).to_string();
+        let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+        // The person's run lists their carried fields, as for an edit in place.
+        let plan = fixture.run_args(&["file", "summarize", &id, "--model", "fake", "--plan"]);
+        assert_eq!(
+            plan["replaces_hand_written"],
+            json!(["summary"]),
+            "{how:?}: {plan}"
+        );
+        // An agent's result does not replace them.
+        let refused = fixture.mcp_response(
+            &["--allow-content"],
+            "submit_task",
+            json!({"file_id":id.parse::<i64>().unwrap(),"task":"summarize","revision":revision,
+                "model":"m","result":{"summary":"An agent's summary."}}),
+        );
+        assert_eq!(refused["result"]["isError"], true, "{how:?}: {refused}");
+    }
+}
