@@ -765,6 +765,269 @@ mod tests {
             .collect()
     }
 
+    /// The README's picture of the viewer: the Index view of a small,
+    /// made-up folder, drawn by `draw` into a test terminal and written as
+    /// SVG in the theme's colours. Regenerate with
+    /// `cargo test --features test-trust --bin filepnt readme_image -- --ignored`.
+    #[test]
+    #[ignore = "writes docs/images/filepnt.svg; run by hand to regenerate it"]
+    fn readme_image() {
+        let dir = std::env::temp_dir().join(format!("filepnt-readme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("sample");
+        let files: [(&str, &str); 10] = [
+            (
+                "contracts/lease-2026.pdf",
+                "lease agreement, flat 3, from March 2026",
+            ),
+            (
+                "contracts/phone-plan.pdf",
+                "phone plan terms and monthly charges",
+            ),
+            (
+                "invoices/2026-01-plumber.pdf",
+                "invoice for a kitchen sink repair",
+            ),
+            (
+                "invoices/2026-02-electric.pdf",
+                "electricity bill for January and February",
+            ),
+            (
+                "invoices/2026-03-internet.pdf",
+                "internet service, March 2026",
+            ),
+            (
+                "notes/garden-plan.md",
+                "# Garden\nRaised beds, tomatoes, beans and a herb border.",
+            ),
+            (
+                "notes/reading-list.md",
+                "# Reading\nNovels and essays to borrow from the library.",
+            ),
+            ("photos/IMG_0412.jpg", "jpeg"),
+            ("photos/IMG_0413.jpg", "jpeg"),
+            (
+                "recipes/lentil-soup.txt",
+                "Red lentils, carrots, cumin, stock. Simmer 25 minutes.",
+            ),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut inventory = Inventory::open(&dir.join("inventory.sqlite3"), &root).unwrap();
+        inventory.scan_with_scope("cli:terminal", true).unwrap();
+        let notes: [(&str, &str, &[&str]); 5] = [
+            (
+                "invoices/2026-02-electric.pdf",
+                "Electricity bill for January and February, paid by direct debit.",
+                &["invoice", "utilities", "2026"],
+            ),
+            (
+                "invoices/2026-01-plumber.pdf",
+                "Plumber's invoice for the kitchen sink repair.",
+                &["invoice", "house"],
+            ),
+            (
+                "contracts/lease-2026.pdf",
+                "Lease for flat 3, twelve months from March 2026.",
+                &["contract", "house"],
+            ),
+            (
+                "notes/garden-plan.md",
+                "Plan for raised beds: tomatoes, beans and herbs.",
+                &["garden", "plans"],
+            ),
+            (
+                "recipes/lentil-soup.txt",
+                "Red lentil soup with carrots and cumin.",
+                &["recipe"],
+            ),
+        ];
+        let listed = inventory.files(0, 100, None).unwrap();
+        let id_of = |path: &str| {
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"].as_str().unwrap().replace('\\', "/") == path)
+                .and_then(|row| row["file_id"].as_i64())
+                .unwrap()
+        };
+        for (path, summary, tags) in notes {
+            let revision = crate::fs_scope::revision(&root, std::path::Path::new(path)).unwrap();
+            inventory
+                .merge_annotation(
+                    id_of(path),
+                    revision,
+                    ("by hand".into(), crate::models::CALLER),
+                    crate::content::Update {
+                        summary: Some(summary.into()),
+                        tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+                        ..Default::default()
+                    },
+                    "cli:terminal",
+                    false,
+                )
+                .unwrap();
+        }
+        let mut app = App::new("sample".into(), None);
+        app.view = 1;
+        app.read(&inventory).unwrap();
+        let selected = app
+            .rows
+            .iter()
+            .position(|row| {
+                row["path"].as_str().unwrap().replace('\\', "/") == "invoices/2026-02-electric.pdf"
+            })
+            .unwrap();
+        app.select(selected);
+        // Paths as most readers' systems write them, whichever made it.
+        for row in &mut app.rows {
+            if let Some(path) = row["path"].as_str() {
+                row["path"] = json!(path.replace('\\', "/"));
+            }
+        }
+        let theme = Theme::catppuccin_mocha();
+        let (width, height) = (100u16, 21u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let svg = svg_of(
+            terminal.backend().buffer(),
+            &theme,
+            "filepnt's viewer: the Index view of a small folder, its files with kind, annotation status and size, and below them the summary and tags of the selected invoice",
+        );
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/images/filepnt.svg");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, svg).unwrap();
+        drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A terminal buffer as SVG: one cell is 8.4 by 18 at 14px, on the
+    /// theme's base, as the family's other pictures are drawn.
+    fn svg_of(buffer: &ratatui::buffer::Buffer, theme: &Theme, title: &str) -> String {
+        use ratatui::style::{Color, Modifier};
+        let (cell_w, cell_h, pad_x, pad_y) = (8.4_f64, 18.0_f64, 22.4_f64, 14.0_f64);
+        let area = buffer.area;
+        let hex = |color: Color, fallback: Color| -> String {
+            match if color == Color::Reset {
+                fallback
+            } else {
+                color
+            } {
+                Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                _ => match fallback {
+                    Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    _ => "#cdd6f4".into(),
+                },
+            }
+        };
+        let escape = |text: &str| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+        let (w, h) = (
+            pad_x * 2.0 + f64::from(area.width) * cell_w,
+            pad_y * 2.0 + f64::from(area.height) * cell_h,
+        );
+        let mut out = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w:.1} {h:.1}\" width=\"{:.0}\" height=\"{:.0}\" font-family=\"'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace\" font-size=\"14\" xml:space=\"preserve\" style=\"white-space:pre\">\n<title>{}</title>\n<rect width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"#1e1e2e\"/>\n",
+            w.ceil(),
+            h.ceil(),
+            escape(title)
+        );
+        let mut texts = String::new();
+        for y in 0..area.height {
+            let top = pad_y + f64::from(y) * cell_h;
+            // Backgrounds, a run of one colour as one rectangle.
+            let mut x = 0;
+            while x < area.width {
+                let bg = buffer[(x, y)].bg;
+                let start = x;
+                while x < area.width && buffer[(x, y)].bg == bg {
+                    x += 1;
+                }
+                if bg != Color::Reset {
+                    out.push_str(&format!(
+                        "<rect x=\"{:.1}\" y=\"{top:.1}\" width=\"{:.1}\" height=\"{cell_h:.1}\" fill=\"{}\"/>\n",
+                        pad_x + f64::from(start) * cell_w,
+                        f64::from(x - start) * cell_w,
+                        hex(bg, theme.surface0)
+                    ));
+                }
+            }
+            // Text, a run of one style as one element; box lines one by one.
+            let style = |x: u16| {
+                let cell = &buffer[(x, y)];
+                (cell.fg, cell.modifier.contains(Modifier::BOLD))
+            };
+            let mut x = 0;
+            while x < area.width {
+                let symbol = buffer[(x, y)].symbol();
+                if symbol == " " {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                let key = style(x);
+                let single = !symbol
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch.is_ascii());
+                let mut run = String::new();
+                if single {
+                    run.push_str(symbol);
+                    x += 1;
+                } else {
+                    while x < area.width && style(x) == key {
+                        let symbol = buffer[(x, y)].symbol();
+                        if !symbol
+                            .chars()
+                            .all(|ch| ch.is_alphanumeric() || ch.is_ascii())
+                        {
+                            break;
+                        }
+                        // A gap of two spaces starts a new element, so a
+                        // renderer that folds spaces keeps the columns.
+                        if symbol == " " && x + 1 < area.width && buffer[(x + 1, y)].symbol() == " "
+                        {
+                            break;
+                        }
+                        run.push_str(symbol);
+                        x += 1;
+                    }
+                }
+                let trimmed = run.trim_end();
+                let cols = trimmed.chars().count();
+                let left = pad_x + f64::from(start) * cell_w;
+                let fill = hex(key.0, theme.text);
+                let bold = if key.1 { " font-weight=\"bold\"" } else { "" };
+                let baseline = top + 13.0;
+                if cols == 1 {
+                    texts.push_str(&format!(
+                        "<text x=\"{:.1}\" y=\"{baseline:.1}\" text-anchor=\"middle\" fill=\"{fill}\"{bold}>{}</text>\n",
+                        left + cell_w / 2.0,
+                        escape(trimmed)
+                    ));
+                } else {
+                    texts.push_str(&format!(
+                        "<text x=\"{left:.1}\" y=\"{baseline:.1}\" textLength=\"{:.1}\" lengthAdjust=\"spacingAndGlyphs\" fill=\"{fill}\"{bold}>{}</text>\n",
+                        cols as f64 * cell_w,
+                        escape(trimmed)
+                    ));
+                }
+            }
+        }
+        out.push_str(&texts);
+        out.push_str("</svg>\n");
+        out
+    }
+
     #[test]
     fn the_viewer_shows_cli_and_mcp_runs_from_the_inventory() {
         let (dir, inventory) = sample_inventory();

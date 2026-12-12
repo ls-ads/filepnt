@@ -1,0 +1,495 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 884.8 406.0" width="885" height="406" font-family="'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="14" xml:space="preserve" style="white-space:pre">
+<title>filepnt's viewer: the Index view of a small folder, its files with kind, annotation status and size, and below them the summary and tags of the selected invoice</title>
+<rect width="884.8" height="406.0" rx="8" fill="#1e1e2e"/>
+<rect x="22.4" y="14.0" width="75.6" height="18.0" fill="#cba6f7"/>
+<rect x="207.2" y="14.0" width="75.6" height="18.0" fill="#89b4fa"/>
+<rect x="30.8" y="122.0" width="823.2" height="18.0" fill="#585b70"/>
+<text x="30.8" y="27.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#11111b" font-weight="bold">filepnt</text>
+<text x="114.8" y="27.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">1 Activity</text>
+<text x="215.6" y="27.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#11111b" font-weight="bold">2 Index</text>
+<text x="291.2" y="27.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">3 Plans</text>
+<text x="375.2" y="27.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">sample</text>
+<text x="26.6" y="45.0" text-anchor="middle" fill="#cba6f7">┌</text>
+<text x="39.2" y="45.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cba6f7">Index</text>
+<text x="93.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="102.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="110.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="119.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="127.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="135.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="144.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="152.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="161.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="169.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="177.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="186.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="194.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="203.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="211.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="219.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="228.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="236.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="245.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="253.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="261.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="270.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="278.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="287.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="295.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="303.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="312.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="320.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="329.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="337.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="345.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="354.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="362.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="371.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="379.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="387.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="396.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="404.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="413.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="421.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="429.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="438.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="446.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="455.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="463.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="471.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="480.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="488.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="497.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="505.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="513.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="522.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="530.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="539.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="547.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="555.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="564.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="572.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="581.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="589.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="597.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="606.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="614.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="623.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="631.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="639.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="648.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="656.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="665.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="673.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="681.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="690.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="698.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="707.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="715.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="723.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="732.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="740.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="749.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="757.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="765.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="774.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="782.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="791.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="799.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="807.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="816.2" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="824.6" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="833.0" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="841.4" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="849.8" y="45.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="858.2" y="45.0" text-anchor="middle" fill="#cba6f7">┐</text>
+<text x="26.6" y="63.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="30.8" y="63.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">file</text>
+<text x="89.6" y="63.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">path</text>
+<text x="576.8" y="63.0" textLength="33.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">kind</text>
+<text x="669.2" y="63.0" textLength="84.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">annotation</text>
+<text x="770.0" y="63.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8" font-weight="bold">bytes</text>
+<text x="858.2" y="63.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="81.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="81.0" text-anchor="middle" fill="#cdd6f4">1</text>
+<text x="89.6" y="81.0" textLength="201.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">contracts/lease-2026.pdf</text>
+<text x="576.8" y="81.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="669.2" y="81.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">current</text>
+<text x="770.0" y="81.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">40</text>
+<text x="858.2" y="81.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="99.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="99.0" text-anchor="middle" fill="#cdd6f4">2</text>
+<text x="89.6" y="99.0" textLength="201.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">contracts/phone-plan.pdf</text>
+<text x="576.8" y="99.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="770.0" y="99.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">36</text>
+<text x="858.2" y="99.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="117.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="117.0" text-anchor="middle" fill="#cdd6f4">3</text>
+<text x="89.6" y="117.0" textLength="235.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">invoices/2026-01-plumber.pdf</text>
+<text x="576.8" y="117.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="669.2" y="117.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">current</text>
+<text x="770.0" y="117.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">33</text>
+<text x="858.2" y="117.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="135.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="135.0" text-anchor="middle" fill="#cdd6f4">4</text>
+<text x="89.6" y="135.0" textLength="243.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">invoices/2026-02-electric.pdf</text>
+<text x="576.8" y="135.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="669.2" y="135.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">current</text>
+<text x="770.0" y="135.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">41</text>
+<text x="858.2" y="135.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="153.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="153.0" text-anchor="middle" fill="#cdd6f4">5</text>
+<text x="89.6" y="153.0" textLength="243.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">invoices/2026-03-internet.pdf</text>
+<text x="576.8" y="153.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="770.0" y="153.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">28</text>
+<text x="858.2" y="153.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="171.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="171.0" text-anchor="middle" fill="#cdd6f4">6</text>
+<text x="89.6" y="171.0" textLength="168.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">notes/garden-plan.md</text>
+<text x="576.8" y="171.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="669.2" y="171.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">current</text>
+<text x="770.0" y="171.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">56</text>
+<text x="858.2" y="171.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="189.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="189.0" text-anchor="middle" fill="#cdd6f4">7</text>
+<text x="89.6" y="189.0" textLength="176.4" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">notes/reading-list.md</text>
+<text x="576.8" y="189.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="770.0" y="189.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">55</text>
+<text x="858.2" y="189.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="207.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="207.0" text-anchor="middle" fill="#cdd6f4">8</text>
+<text x="89.6" y="207.0" textLength="159.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">photos/IMG_0412.jpg</text>
+<text x="576.8" y="207.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">image</text>
+<text x="774.2" y="207.0" text-anchor="middle" fill="#cdd6f4">4</text>
+<text x="858.2" y="207.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="225.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="35.0" y="225.0" text-anchor="middle" fill="#cdd6f4">9</text>
+<text x="89.6" y="225.0" textLength="159.6" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">photos/IMG_0413.jpg</text>
+<text x="576.8" y="225.0" textLength="42.0" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">image</text>
+<text x="774.2" y="225.0" text-anchor="middle" fill="#cdd6f4">4</text>
+<text x="858.2" y="225.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="243.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="30.8" y="243.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">10</text>
+<text x="89.6" y="243.0" textLength="193.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">recipes/lentil-soup.txt</text>
+<text x="576.8" y="243.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">document</text>
+<text x="669.2" y="243.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">current</text>
+<text x="770.0" y="243.0" textLength="16.8" lengthAdjust="spacingAndGlyphs" fill="#cdd6f4">54</text>
+<text x="858.2" y="243.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="261.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="858.2" y="261.0" text-anchor="middle" fill="#cba6f7">│</text>
+<text x="26.6" y="279.0" text-anchor="middle" fill="#cba6f7">└</text>
+<text x="35.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="43.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="51.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="60.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="68.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="77.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="85.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="93.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="102.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="110.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="119.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="127.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="135.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="144.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="152.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="161.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="169.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="177.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="186.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="194.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="203.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="211.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="219.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="228.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="236.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="245.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="253.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="261.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="270.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="278.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="287.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="295.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="303.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="312.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="320.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="329.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="337.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="345.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="354.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="362.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="371.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="379.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="387.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="396.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="404.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="413.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="421.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="429.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="438.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="446.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="455.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="463.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="471.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="480.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="488.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="497.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="505.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="513.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="522.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="530.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="539.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="547.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="555.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="564.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="572.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="581.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="589.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="597.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="606.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="614.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="623.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="631.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="639.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="648.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="656.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="665.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="673.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="681.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="690.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="698.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="707.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="715.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="723.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="732.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="740.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="749.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="757.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="765.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="774.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="782.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="791.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="799.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="807.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="816.2" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="824.6" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="833.0" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="841.4" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="849.8" y="279.0" text-anchor="middle" fill="#cba6f7">─</text>
+<text x="858.2" y="279.0" text-anchor="middle" fill="#cba6f7">┘</text>
+<text x="26.6" y="297.0" text-anchor="middle" fill="#6c7086">┌</text>
+<text x="39.2" y="297.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">detail</text>
+<text x="102.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="110.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="119.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="127.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="135.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="144.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="152.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="161.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="169.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="177.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="186.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="194.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="203.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="211.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="219.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="228.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="236.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="245.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="253.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="261.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="270.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="278.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="287.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="295.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="303.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="312.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="320.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="329.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="337.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="345.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="354.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="362.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="371.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="379.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="387.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="396.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="404.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="413.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="421.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="429.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="438.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="446.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="455.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="463.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="471.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="480.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="488.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="497.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="505.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="513.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="522.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="530.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="539.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="547.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="555.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="564.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="572.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="581.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="589.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="597.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="606.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="614.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="623.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="631.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="639.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="648.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="656.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="665.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="673.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="681.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="690.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="698.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="707.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="715.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="723.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="732.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="740.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="749.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="757.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="765.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="774.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="782.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="791.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="799.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="807.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="816.2" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="824.6" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="833.0" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="841.4" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="849.8" y="297.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="858.2" y="297.0" text-anchor="middle" fill="#6c7086">┐</text>
+<text x="26.6" y="315.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="30.8" y="315.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">41 bytes</text>
+<text x="110.6" y="315.0" text-anchor="middle" fill="#a6adc8">·</text>
+<text x="123.2" y="315.0" textLength="243.6" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">invoices/2026-02-electric.pdf</text>
+<text x="379.4" y="315.0" text-anchor="middle" fill="#a6adc8">·</text>
+<text x="392.0" y="315.0" textLength="151.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">annotation current</text>
+<text x="858.2" y="315.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="26.6" y="333.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="30.8" y="333.0" textLength="613.2" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">summary: Electricity bill for January and February, paid by direct debit.</text>
+<text x="858.2" y="333.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="26.6" y="351.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="30.8" y="351.0" textLength="252.0" lengthAdjust="spacingAndGlyphs" fill="#a6adc8">tags: invoice, utilities, 2026</text>
+<text x="858.2" y="351.0" text-anchor="middle" fill="#6c7086">│</text>
+<text x="26.6" y="369.0" text-anchor="middle" fill="#6c7086">└</text>
+<text x="35.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="43.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="51.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="60.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="68.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="77.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="85.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="93.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="102.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="110.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="119.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="127.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="135.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="144.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="152.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="161.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="169.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="177.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="186.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="194.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="203.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="211.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="219.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="228.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="236.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="245.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="253.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="261.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="270.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="278.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="287.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="295.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="303.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="312.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="320.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="329.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="337.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="345.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="354.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="362.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="371.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="379.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="387.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="396.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="404.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="413.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="421.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="429.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="438.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="446.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="455.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="463.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="471.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="480.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="488.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="497.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="505.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="513.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="522.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="530.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="539.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="547.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="555.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="564.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="572.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="581.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="589.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="597.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="606.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="614.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="623.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="631.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="639.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="648.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="656.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="665.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="673.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="681.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="690.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="698.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="707.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="715.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="723.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="732.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="740.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="749.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="757.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="765.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="774.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="782.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="791.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="799.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="807.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="816.2" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="824.6" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="833.0" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="841.4" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="849.8" y="369.0" text-anchor="middle" fill="#6c7086">─</text>
+<text x="858.2" y="369.0" text-anchor="middle" fill="#6c7086">┘</text>
+<text x="22.4" y="387.0" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#6c7086">j/k move</text>
+<text x="102.2" y="387.0" text-anchor="middle" fill="#6c7086">·</text>
+<text x="114.8" y="387.0" textLength="58.8" lengthAdjust="spacingAndGlyphs" fill="#6c7086">gt view</text>
+<text x="186.2" y="387.0" text-anchor="middle" fill="#6c7086">·</text>
+<text x="198.8" y="387.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">/ find</text>
+<text x="261.8" y="387.0" text-anchor="middle" fill="#6c7086">·</text>
+<text x="274.4" y="387.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">? help</text>
+<text x="337.4" y="387.0" text-anchor="middle" fill="#6c7086">·</text>
+<text x="350.0" y="387.0" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#6c7086">q quit</text>
+</svg>

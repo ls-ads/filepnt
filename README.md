@@ -6,6 +6,8 @@ Status: early, no release yet.
 
 Part of datapnt, with [modelpnt](https://github.com/ls-ads/modelpnt), [specpnt](https://github.com/ls-ads/specpnt), [gridpnt](https://github.com/ls-ads/gridpnt) and [storypnt](https://github.com/ls-ads/storypnt).
 
+![filepnt's viewer: the Index view of a small folder, listing each file's path, kind, annotation status and size, with the selected invoice's summary and tags in the detail pane below](docs/images/filepnt.svg)
+
 ## What it does
 
 - Indexes a folder's metadata into a ledger of scans and changes. Scans honour `.gitignore`, and scheduled jobs repeat them.
