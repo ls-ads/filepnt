@@ -309,6 +309,11 @@ fn without_content(value: &mut Value) {
             object.retain(|key, _| {
                 !CONTENT_FIELDS.contains(&key.as_str()) && key != "sensitivity_reason"
             });
+            // A write's message is free text, so it is content (convention 7.10):
+            // without the grant an event has no message field at all.
+            if object.contains_key("event_id") {
+                object.remove("message");
+            }
             // An event's before and after say nothing of sensitivity, format or
             // identity evidence: the file list carries the current flag, and a
             // history of it would tell detected from marked (8.2a).

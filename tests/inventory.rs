@@ -2920,6 +2920,14 @@ fn writes_record_their_message_and_report_what_changed() {
         "{latest}"
     );
 
+    // A message is content: an agent without --allow-content sees no message field.
+    let ungranted = fixture.mcp_response(&[], "list_events", json!({}));
+    let text = ungranted["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("message"), "{text}");
+    assert!(!text.contains("agent's look"), "{text}");
+    let granted = fixture.mcp("list_events", json!({}));
+    assert_eq!(granted["items"][0]["message"], "agent's look", "{granted}");
+
     // A write without a message records none and still reports its changes.
     let quiet = fixture.run("index");
     assert!(quiet["changed"]["events"].as_i64().unwrap() >= 2, "{quiet}");
@@ -2994,6 +3002,12 @@ fn annotation_edits_are_refused_against_a_stale_version() {
     let read = fixture.run_args(&["file", "read", "1"]);
     assert_eq!(read["annotation"]["summary"], "Second");
     assert_eq!(read["annotation"]["version"], 2);
+
+    let listed = fixture.run_args(&["file", "list", "--fields", "annotation"]);
+    assert_eq!(
+        listed["items"][0]["annotation"]["data"]["version"], 2,
+        "{listed}"
+    );
 
     // Without expect_version the edit goes ahead, as before.
     assert!(set("Third", None).status.success());
