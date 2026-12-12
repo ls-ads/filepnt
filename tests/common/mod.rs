@@ -283,6 +283,12 @@ pub fn folder_key(folder: &Path) -> String {
 /// A loopback OpenAI-compatible endpoint that answers every task with the
 /// same summary and reports 100 tokens per answer.
 pub fn fake_model() -> (u16, std::sync::Arc<AtomicU64>) {
+    fake_model_with(|| {})
+}
+
+/// A fake model that runs `during` while each completion is in flight,
+/// before it answers.
+pub fn fake_model_with(during: impl Fn() + Send + 'static) -> (u16, std::sync::Arc<AtomicU64>) {
     use std::io::{BufRead, BufReader, Read};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -311,6 +317,7 @@ pub fn fake_model() -> (u16, std::sync::Arc<AtomicU64>) {
                 json!({"data":[{"id":"fake"}]})
             } else {
                 counted.fetch_add(1, Ordering::SeqCst);
+                during();
                 // A file that says "poison" gets an answer that is not JSON.
                 let content = if String::from_utf8_lossy(&body).contains("poison") {
                     "not json"

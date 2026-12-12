@@ -1913,3 +1913,136 @@ fn without_content_an_agent_cannot_tell_the_persons_fields_and_none_are_sent() {
     );
     assert!(with.to_string().contains("written by the person"), "{with}");
 }
+
+#[test]
+fn a_field_the_person_writes_while_the_model_runs_is_kept() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    fixture.run("index");
+    let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
+    // While the model works, the person writes the summary by hand.
+    let dir = fixture.0.clone();
+    let (port, _) = fake_model_with(move || {
+        let person = Fixture(dir.clone());
+        set_by_hand(
+            &person,
+            "1",
+            json!({"summary":"Written meanwhile.","model":"s","revision":revision}),
+        );
+        std::mem::forget(person);
+    });
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+    // The person's own run had nothing of theirs to replace when it began,
+    // so it asked nothing; it does not replace what they wrote meanwhile.
+    let run = fixture
+        .command()
+        .args([
+            "file",
+            "summarize",
+            "1",
+            "--model",
+            "fake",
+            "--skip-indexing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("while this run"),
+        "{run:?}"
+    );
+    let read = fixture.run_args(&["file", "read", "1"]);
+    assert_eq!(
+        read["annotation"]["summary"], "Written meanwhile.",
+        "{read}"
+    );
+}
+
+/// The person's batch at a terminal: start it, wait for its question, run
+/// `meanwhile`, then answer `answer`.
+fn batch_answering(fixture: &Fixture, answer: &str, meanwhile: impl FnOnce()) -> Output {
+    use std::io::Read;
+    let mut child = fixture
+        .command()
+        .args([
+            "file",
+            "annotate",
+            "--model",
+            "fake",
+            "--tasks",
+            "summarize",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut asked = Vec::new();
+    let mut byte = [0];
+    while !String::from_utf8_lossy(&asked).contains("[y/N]") {
+        assert_eq!(stderr.read(&mut byte).unwrap(), 1, "no question asked");
+        asked.push(byte[0]);
+    }
+    meanwhile();
+    writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
+    let mut output = child.wait_with_output().unwrap();
+    stderr.read_to_end(&mut asked).unwrap();
+    output.stderr = asked;
+    output
+}
+
+#[test]
+fn the_person_confirms_the_pairs_asked_and_a_changed_index_replaces_nothing() {
+    let fixture = Fixture::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(fixture.path(name), format!("the note {name}")).unwrap();
+    }
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
+    ));
+    fixture.run("index");
+    let by_hand = |name: &str, summary: &str| {
+        let id = id_of(&fixture, name).to_string();
+        let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+        set_by_hand(
+            &fixture,
+            &id,
+            json!({"summary":summary,"model":"s","revision":revision}),
+        );
+    };
+    let summary = |name: &str| {
+        fixture.run_args(&["file", "read", &id_of(&fixture, name).to_string()])["annotation"]
+            ["summary"]
+            .clone()
+    };
+    by_hand("a.txt", "Mine, a.");
+    // Asked about a.txt and answering yes, the person's run replaces it,
+    // keeping their text as history, and annotates the others.
+    let run = batch_answering(&fixture, "y", || {});
+    assert!(run.status.success(), "{run:?}");
+    let asked = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(asked.contains("a.txt (summary)"), "{asked}");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(summary(name), "A synthetic note.", "{name}");
+    }
+    let a = fixture.run_args(&["file", "read", &id_of(&fixture, "a.txt").to_string()]);
+    assert_eq!(a["annotation"]["history"][0]["summary"], "Mine, a.", "{a}");
+    // Asked about a.txt only, the person writes b.txt by hand before they
+    // answer: the run would now replace that too, so it replaces nothing.
+    by_hand("a.txt", "Mine again, a.");
+    let run = batch_answering(&fixture, "y", || by_hand("b.txt", "Mine, b."));
+    assert!(!run.status.success(), "{run:?}");
+    let said = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(
+        said.contains("the index changed since you were asked"),
+        "{said}"
+    );
+    assert!(!said.contains("b.txt (summary)"), "{said}");
+    assert_eq!(summary("a.txt"), "Mine again, a.");
+    assert_eq!(summary("b.txt"), "Mine, b.");
+}

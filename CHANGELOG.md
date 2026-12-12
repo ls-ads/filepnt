@@ -8,6 +8,7 @@
 
 ### Changed
 
+- A model run replaces only the person's fields it found before it sent anything: one the person writes while the model works is kept, and the run says so.
 - An agent's or a script's model run no longer sends the model a file whose fields for the task the person wrote; the refusal is decided first and recorded as an `annotated` event.
 - Without `--allow-content`, a saved result and one kept from the person's fields both answer `status: processed`; annotation events carry no actor, before or after; annotations carry no `history` or `version`; `annotate_files` over fewer than ten files gives no `tokens_used` or `changed`; `standardize_tags` gives no `hand_written_tags_kept`.
 - The person's annotation fields follow the file when it gets a new identity: an editor's save that writes a new file and renames it over the old one, a delete and re-create at the same path, and a move a rename cannot make (matched by content). A record under a file's identity counts only when its path or content agrees, so a reused identity brings no other file's fields. Annotation stores gain a `path` column; an inventory without it needs `filepnt index` before `filepnt mcp` serves it.

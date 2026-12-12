@@ -370,6 +370,10 @@ pub(crate) struct Update {
     pub private_info: Option<bool>,
     /// Refuse unless the annotation is at this version (convention 7.10).
     pub expect_version: Option<u64>,
+    /// For a model run: the person's fields it may replace, those it found
+    /// before it sent anything. One the person writes while it runs is kept,
+    /// checked under the writer lock (AUG-006).
+    pub replaceable: Option<Vec<&'static str>>,
 }
 
 /// A caller-supplied annotation (`annotate` / MCP `annotate_file`).
@@ -400,6 +404,7 @@ impl Annotation {
                 sexual_content,
                 private_info: self.private_info,
                 expect_version: None,
+                replaceable: None,
             },
         ))
     }
@@ -859,6 +864,13 @@ impl Inventory {
             if !held.is_empty() {
                 return Err(self.keep(path, actor, &held)?);
             }
+        }
+        if let Some(allowed) = &update.replaceable
+            && let Some(field) = replaced.iter().find(|field| !allowed.contains(field))
+        {
+            bail!(
+                "the person wrote this file's {field} while this run was going; it is kept. Run again to replace it"
+            );
         }
         // The person replacing their own hand-written text with a profile's
         // result keeps it as history first (convention 13.8).
