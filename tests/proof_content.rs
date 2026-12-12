@@ -1658,3 +1658,67 @@ fn a_confirmed_batch_covers_the_files_listed_never_a_count() {
     let read = fixture.run_args(&["file", "read", &mine.to_string()]);
     assert_eq!(read["annotation"]["summary"], "Mine.", "{read}");
 }
+
+/// A server that answers every request with `reply` and counts requests.
+fn answering(reply: &'static str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (port, count)
+}
+
+#[test]
+fn the_endpoint_is_reached_directly_and_its_redirects_are_not_followed() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "a note").unwrap();
+    // Where a redirect points: it must never be asked.
+    let (target, target_asked) = answering(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"fake\"}]}  ",
+    );
+    let redirect: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_boxed_str(),
+    );
+    let (port, endpoint_asked) = answering(redirect);
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
+    ));
+    // A proxy in the environment: it must never be asked either.
+    let (proxy, proxy_asked) = answering("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+    let proxy_url = format!("http://127.0.0.1:{proxy}");
+    let output = fixture
+        .command()
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args(["file", "summarize", "1", "--model", "fake", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        endpoint_asked.load(Ordering::SeqCst) >= 1,
+        "the endpoint was not reached"
+    );
+    assert_eq!(proxy_asked.load(Ordering::SeqCst), 0, "a proxy was used");
+    assert_eq!(
+        target_asked.load(Ordering::SeqCst),
+        0,
+        "a redirect was followed"
+    );
+}

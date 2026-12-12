@@ -59,3 +59,35 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
     assert!(message.contains("never read for allowances"), "{message}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_terminal_seam_is_ignored_without_the_seam() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("filepnt-seamterm-{}-{stamp}", std::process::id()));
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let filepnt = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_filepnt"));
+        command
+            .env("FILEPNT_HOME", dir.join("home"))
+            // Claims a terminal; stdin is not one, so this is a script.
+            .env("FILEPNT_TEST_TERMINAL", "1")
+            .arg("--json")
+            .arg("--root")
+            .arg(&root)
+            .arg("--db")
+            .arg(dir.join("inventory.sqlite3"))
+            .stdin(Stdio::null());
+        command
+    };
+    assert!(filepnt().arg("index").output().unwrap().status.success());
+    let events = filepnt().args(["event", "list"]).output().unwrap();
+    let events = String::from_utf8_lossy(&events.stdout);
+    assert!(events.contains("\"cli:script\""), "{events}");
+    assert!(!events.contains("cli:terminal"), "{events}");
+    let _ = fs::remove_dir_all(&dir);
+}

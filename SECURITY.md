@@ -14,7 +14,11 @@ Data piped on stdin therefore counts as a script. Every command that reads JSON 
 
 These protections hold against an agent confined to MCP and against accidents. They do not hold against an agent with a shell, which can run filepnt in a terminal of its own as the person would.
 
-When the person runs a model over a field they wrote by hand, their text is kept as history. At a terminal the run lists those fields and asks first, unless `--yes`; `--plan` lists them and changes nothing.
+When the person runs a model over a field they wrote by hand, their text is kept as history. At a terminal the run lists those fields and asks first, unless `--yes`; `--plan` lists them and changes nothing. A run the person confirmed replaces only the fields they were shown. The fields the person wrote carry forward to a file's next revision as theirs, so no agent or script replaces them there either.
+
+## Annotating without content
+
+An agent granted `--allow-annotate` without `--allow-content` can have file text sent to the person's own registered model on a loopback endpoint, and gets back only statuses and counts, never the text or what the model said.
 
 An annotation field with no recorded author was written before authors were kept. It counts as the person's until the person replaces it.
 
@@ -55,6 +59,6 @@ The server still starts in such a folder, so the person's client can show why: i
 
 ## The test seam
 
-The Cargo feature `test-trust` lets an environment variable stand in for the operating system's config folder, so the integration tests can grant allowances. It also lets an environment variable stand in for a terminal. The seam exists only in debug builds, and a release build with the feature does not compile.
+The Cargo feature `test-trust` lets an environment variable stand in for the operating system's config folder, so the integration tests can grant allowances. It also lets an environment variable stand in for a terminal, and one stand in for the operating system's scheduler. The seam exists only in debug builds with the feature, and a release build with the feature does not compile. A build without it ignores the variables, which `tests/seam_free.rs` checks.
 
 Known limit: `cargo install --debug --features test-trust` still produces a binary that carries the seam. In that binary, an environment variable can grant folder allowances and make a script count as the person. Never install filepnt that way.

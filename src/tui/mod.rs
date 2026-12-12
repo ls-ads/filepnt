@@ -538,6 +538,18 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 /// counter: at most once a second (convention 11.5).
 const IDLE_CHECK: Duration = Duration::from_millis(1000);
 
+/// With no input for IDLE_CHECK, look at the store's change counter: read
+/// again and redraw only when another writer changed it (convention 11.5).
+fn idle(app: &mut App, inventory: &Inventory, version: &mut i64) -> Result<bool> {
+    let current = inventory.data_version()?;
+    if current == *version {
+        return Ok(false);
+    }
+    *version = current;
+    app.read(inventory)?;
+    Ok(true)
+}
+
 pub fn run(inventory: &Inventory) -> Result<()> {
     let (theme, problem) = theme::load();
     let mut app = App::new(inventory.root().display().to_string(), problem);
@@ -551,12 +563,7 @@ pub fn run(inventory: &Inventory) -> Result<()> {
                 terminal.draw(|frame| draw(frame, &mut app, &theme))?;
             }
             if !event::poll(IDLE_CHECK)? {
-                let current = inventory.data_version()?;
-                redraw = current != version;
-                if redraw {
-                    version = current;
-                    app.read(inventory)?;
-                }
+                redraw = idle(&mut app, inventory, &mut version)?;
                 continue;
             }
             // Any event, a resize included, redraws.
@@ -822,6 +829,30 @@ mod tests {
         }
         assert_eq!(inventory.db.total_changes(), before);
         drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_idle_viewer_redraws_only_when_another_writer_changed_the_store() {
+        assert!(IDLE_CHECK <= Duration::from_secs(1));
+        let (dir, inventory) = sample_inventory();
+        let mut app = App::new("sample".into(), None);
+        app.read(&inventory).unwrap();
+        let rows = app.rows.len();
+        let mut version = inventory.data_version().unwrap();
+        // Nothing changed: no read, no redraw, however often it looks.
+        for _ in 0..3 {
+            assert!(!idle(&mut app, &inventory, &mut version).unwrap());
+        }
+        assert_eq!(app.rows.len(), rows);
+        // Another writer scans: the next look reads and redraws, once.
+        let mut other = Inventory::open(&dir.join("inventory.sqlite3"), &dir.join("root")).unwrap();
+        std::fs::write(dir.join("root").join("c.txt"), "c").unwrap();
+        other.scan_with_scope("cli:terminal", false).unwrap();
+        assert!(idle(&mut app, &inventory, &mut version).unwrap());
+        assert!(app.rows.len() > rows);
+        assert!(!idle(&mut app, &inventory, &mut version).unwrap());
+        drop((inventory, other));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
