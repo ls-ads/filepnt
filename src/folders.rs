@@ -39,10 +39,71 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
             .map_or_else(|| home().map(|home| home.join(".config")), Ok)?
             .join(NAME),
     };
+    let directory = if relocated().is_some() {
+        directory
+    } else {
+        settle(
+            directory,
+            Some(
+                "filepnt's config folder still has the name an earlier version gave it; run `filepnt index` at a terminal first",
+            ),
+        )?
+    };
     if !is_read_only() {
         fs::create_dir_all(&directory).context("create the per-user filepnt config folder")?;
     }
     Ok(directory)
+}
+
+/// Set when the person runs a command that changes something at a
+/// terminal: only then is a folder an earlier version named `Filepnt`
+/// renamed (A17). Serving MCP or running a read leaves it as it is.
+static MIGRATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn allow_migration() {
+    MIGRATE.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Both folders at once, whether or not this command uses them; one
+    // that cannot be located is left for the command to report.
+    let _ = config_dir();
+    let _ = data_dir();
+}
+
+fn may_migrate() -> bool {
+    MIGRATE.load(std::sync::atomic::Ordering::SeqCst) && !is_read_only()
+}
+
+/// Where a per-user folder is, given the name an earlier version used. When
+/// only `Filepnt` is there, the person's command renames it; anything else
+/// uses it where it is, except serving MCP when `refusal` is given.
+fn settle(directory: PathBuf, refusal: Option<&str>) -> Result<PathBuf> {
+    if !only_earlier_name(&directory) {
+        return Ok(directory);
+    }
+    if may_migrate() {
+        lower_case(&directory);
+        return Ok(directory);
+    }
+    if let Some(refusal) = refusal
+        && is_read_only()
+    {
+        bail!("{refusal}");
+    }
+    Ok(directory
+        .parent()
+        .map_or(directory.clone(), |parent| parent.join("Filepnt")))
+}
+
+/// Whether the folder's parent holds `Filepnt` and not `filepnt`, as the
+/// names are listed, so a case-insensitive file system answers too.
+fn only_earlier_name(directory: &Path) -> bool {
+    let Some(entries) = directory
+        .parent()
+        .and_then(|parent| fs::read_dir(parent).ok())
+    else {
+        return false;
+    };
+    let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+    !names.iter().any(|name| name == NAME) && names.iter().any(|name| name == "Filepnt")
 }
 
 /// Set when serving MCP: starting the server renames, migrates and creates
@@ -69,17 +130,13 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
             .map_or_else(|| home().map(|home| home.join(".local/share")), Ok)?
             .join(NAME),
     };
-    if is_read_only() {
-        // Use a folder an earlier version named `Filepnt` where it is.
-        if !directory.exists()
-            && let Some(legacy) = directory.parent().map(|parent| parent.join("Filepnt"))
-            && legacy.is_dir()
-        {
-            return Ok(legacy);
-        }
+    // Serving MCP uses a data folder an earlier version named `Filepnt`
+    // where it is; the person's command renames it.
+    let directory = if relocated().is_some() {
+        directory
     } else {
-        lower_case(&directory);
-    }
+        settle(directory, None)?
+    };
     // Starting the MCP server creates nothing of the person's (A17).
     if !is_read_only() {
         fs::create_dir_all(&directory).context("create the per-user filepnt data folder")?;
@@ -92,13 +149,6 @@ fn lower_case(directory: &Path) {
     let Some(parent) = directory.parent() else {
         return;
     };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
-    if names.iter().any(|name| name == NAME) || !names.iter().any(|name| name == "Filepnt") {
-        return;
-    }
     // Two steps, so a case-insensitive file system sees a real rename.
     let step = parent.join("filepnt-renaming");
     if fs::rename(parent.join("Filepnt"), &step).is_ok() && fs::rename(&step, directory).is_err() {

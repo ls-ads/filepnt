@@ -17,5 +17,9 @@
 - If filepnt cannot tell whether a plan was built from embedded tags, an agent's apply or reverse is refused.
 - Without `--allow-content`, events on annotations name the actor only as `mcp` when an agent wrote them, and otherwise not at all.
 - `filepnt mcp` creates no database, data folder or private store, and migrates nothing.
+- A config or data folder an earlier version named `Filepnt` is renamed only when the person runs a command that changes something at a terminal. Reads and scripts use it where it is. While the config folder keeps the old name, `filepnt mcp` answers calls that need it with one sentence saying how to rename it.
+- Without `--allow-content`, a write that touches a file in a private folder answers with the file's id and status only, with no `changed` report.
+- An annotation from a registered model records the model the endpoint reported, not the configured name.
+- The viewer's actor column fits the longest actor shown.
 - The viewer shows when an annotation is stale, and its history.
 - `SECURITY.md` states the known limits.

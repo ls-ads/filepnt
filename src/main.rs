@@ -1121,6 +1121,22 @@ fn run() -> Result<()> {
         query: cli_query(&matches),
     };
     let write = output.tool.is_some_and(|tool| mcp::WRITES.contains(&tool));
+    // Only the person's command that changes something renames a folder an
+    // earlier version named `Filepnt`; a read or a script does not (A17).
+    if (write
+        || [
+            "config set",
+            "config remove",
+            "config edit",
+            "install",
+            "job run",
+        ]
+        .contains(&path.as_str()))
+        && command_line_actor() == "cli:terminal"
+        && !matches!(args.command, Command::Mcp { .. })
+    {
+        folders::allow_migration();
+    }
     if args.message.is_some() && !write {
         bail!(
             "--message goes with a command that records events: {}",

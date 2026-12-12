@@ -2205,18 +2205,25 @@ fn earlier_registry_and_folder_names_are_migrated() {
         ["Filepnt"],
         "the server changed the person's folders"
     );
-    let status = json_command()
-        .env_remove("FILEPNT_HOME")
-        .env("LOCALAPPDATA", &local)
-        .env("XDG_DATA_HOME", &local)
-        .env("HOME", &local)
-        .env("APPDATA", &local)
-        .env("XDG_CONFIG_HOME", &local)
-        .arg("status")
-        .arg(fixture.path(""))
-        .output()
-        .unwrap();
-    assert!(status.status.success(), "{status:?}");
+    let person = |words: &[&str]| {
+        let output = json_command()
+            .env_remove("FILEPNT_HOME")
+            .env("FILEPNT_TEST_TERMINAL", "1")
+            .env("LOCALAPPDATA", &local)
+            .env("XDG_DATA_HOME", &local)
+            .env("HOME", &local)
+            .env("APPDATA", &local)
+            .env("XDG_CONFIG_HOME", &local)
+            .args(words)
+            .arg(fixture.path(""))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    // A read at a terminal renames nothing (A17).
+    person(&["status"]);
+    assert_eq!(names(), ["Filepnt"], "a read renamed the person's folder");
+    person(&["index"]);
     // A person's command renames the earlier folder, keeping what it held.
     let names = names();
     assert!(names.contains(&"filepnt".to_owned()), "{names:?}");
@@ -2225,6 +2232,107 @@ fn earlier_registry_and_folder_names_are_migrated() {
         fs::read_to_string(parent.join("filepnt").join("marker")).unwrap(),
         "kept"
     );
+}
+
+#[test]
+fn earlier_config_and_data_folders_in_two_places_are_renamed_only_by_the_persons_command() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "a").unwrap();
+    // The config folder and the data folder sit in different places, as
+    // Roaming and Local do on Windows (on macOS both are one folder).
+    let home = fixture.0.join("home");
+    let (roaming, local) = (fixture.0.join("roaming"), fixture.0.join("local"));
+    let config_parent = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        roaming.clone()
+    };
+    let data_parent = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        local.clone()
+    };
+    fs::create_dir_all(config_parent.join("Filepnt")).unwrap();
+    fs::create_dir_all(data_parent.join("Filepnt")).unwrap();
+    fs::write(
+        config_parent.join("Filepnt").join("config.ini"),
+        "[model kept]\nendpoint = http://127.0.0.1:18999/v1\nmodel = fake\nprivate = no\n",
+    )
+    .unwrap();
+    fs::write(data_parent.join("Filepnt").join("marker"), "kept").unwrap();
+    let names = |parent: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let unchanged = |why: &str| {
+        assert_eq!(names(&config_parent), ["Filepnt"], "{why}");
+        assert_eq!(names(&data_parent), ["Filepnt"], "{why}");
+    };
+    let command = |terminal: bool| {
+        let mut command = json_command();
+        command
+            .env_remove("FILEPNT_HOME")
+            .env_remove("FILEPNT_TEST_TERMINAL")
+            .env("APPDATA", &roaming)
+            .env("XDG_CONFIG_HOME", &roaming)
+            .env("LOCALAPPDATA", &local)
+            .env("XDG_DATA_HOME", &local)
+            .env("HOME", &home)
+            .arg("--root")
+            .arg(fixture.path(""));
+        if terminal {
+            command.env("FILEPNT_TEST_TERMINAL", "1");
+        }
+        command
+    };
+    let run = |terminal: bool, words: &[&str]| {
+        let output = command(terminal).args(words).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // A script's command uses both folders where they are.
+    assert_eq!(run(false, &["index"])["files"], 1);
+    unchanged("a script renamed the person's folders");
+    assert!(data_parent.join("Filepnt/inventory.sqlite3").is_file());
+    // Serving MCP renames nothing, and a call that needs the config answers
+    // the one sentence.
+    let mut server = command(false)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        server.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}})
+    )
+    .unwrap();
+    let served = server.wait_with_output().unwrap();
+    let answer = String::from_utf8_lossy(&served.stdout);
+    assert!(
+        answer.contains("config folder still has the name an earlier version gave it"),
+        "{answer}"
+    );
+    unchanged("the server renamed the person's folders");
+    // A read at a terminal renames nothing either.
+    assert_eq!(run(true, &["status"])["files"], 1);
+    unchanged("a read renamed the person's folders");
+    // The person's command that changes something renames both, keeping
+    // what they held.
+    run(true, &["index"]);
+    assert_eq!(names(&config_parent), ["filepnt"]);
+    assert_eq!(names(&data_parent), ["filepnt"]);
+    assert_eq!(
+        fs::read_to_string(data_parent.join("filepnt/marker")).unwrap(),
+        "kept"
+    );
+    assert!(data_parent.join("filepnt/inventory.sqlite3").is_file());
+    assert_eq!(run(true, &["config", "list"])["models"][0]["name"], "kept");
 }
 
 #[test]
