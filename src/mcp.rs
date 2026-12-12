@@ -63,7 +63,7 @@ fn instructions(p: Permissions) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "Filepnt inventories a folder, tracks file history in a local ledger, plans reversible moves, and runs predefined summarize, tag and classify tasks with a registered model. Call `status` first. Files in folders marked private are never readable here. Powers are granted by the person when starting the server: {list}. A call without its power is refused naming the flag."
+        "Filepnt inventories a folder, tracks file history in a local ledger, plans reversible moves, and runs predefined summarize, tag and classify tasks with a registered model. Call `status` first. Files in folders marked private are never readable here. Powers are granted by the person when starting the server: {list}. A call without its power is refused naming the flag. Writes take an optional `message` (why), kept with their events."
     )
 }
 
@@ -101,7 +101,31 @@ pub fn serve(inventory: &mut Inventory, permissions: Permissions) -> Result<()> 
     Ok(())
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+/// Tools that record events and so take an optional `message` and report
+/// what they changed (convention 7.10).
+pub(crate) const WRITES: [&str; 14] = [
+    "index",
+    "start_index",
+    "set_annotation",
+    "summarize_file",
+    "tag_file",
+    "classify_file",
+    "annotate_files",
+    "submit_task",
+    "standardize_tags",
+    "plan_organization",
+    "revert_plan",
+    "apply_plan",
+    "add_job",
+    "remove_job",
+];
+
+fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
+    if WRITES.contains(&name)
+        && let Some(object) = properties.as_object_mut()
+    {
+        object.insert("message".into(), json!({"type":"string"}));
+    }
     let (read_only, destructive, idempotent, open_world) = hints(name);
     json!({"name":name,"description":description,"inputSchema":{
         "type":"object","properties":properties,"required":required,"additionalProperties":false
@@ -433,14 +457,14 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "annotate_files",
-            "Run summarize, tag and classify together over many files with one index refresh. With model caller, returns prepared excerpts for unprotected files; submit each with submit_task.",
+            "Run summarize, tag and classify over many files after one index refresh (unless skip_indexing). With model caller, returns prepared excerpts; submit each with submit_task.",
             json!({"model":{"type":"string","description":"Registered model profile, or caller."},
                 "tasks":{"type":"string","default":"summarize,tag,classify"},
                 "pending":{"type":"boolean","default":false,"description":"Only files whose annotation is missing, stale, or incomplete."},
                 "recursive":{"type":"boolean","default":false},"skip_indexing":{"type":"boolean","default":false},
                 "cursor":page,"limit":with(limits::schema(1, limits::BATCH), "default", json!(20)),
                 "budget_tokens":{"type":"integer","minimum":1,"maximum":limits::BUDGET_TOKENS,
-                    "description":"Stop before the next file once the registered model has used this many tokens."}}),
+                    "description":"Stop once the registered model has used this many tokens."}}),
             &["model"],
         ),
         tool(
@@ -543,9 +567,9 @@ pub(crate) fn tools() -> Value {
         tools.push(tool(
             name,
             description,
-            json!({"file_id":id,"model":{"type":"string","description":"Registered model profile, or caller to prepare the task for this harness."},
-                "recursive":{"type":"boolean","default":false,"description":"Include subfolders in the index refresh."},
-                "skip_indexing":{"type":"boolean","default":false,"description":"Use the existing index without refreshing it."}}),
+            json!({"file_id":id,"model":{"type":"string","description":"Registered model profile, or caller."},
+                "recursive":{"type":"boolean","default":false},
+                "skip_indexing":{"type":"boolean","default":false}}),
             &["file_id", "model"],
         ));
     }
@@ -752,8 +776,24 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
         object.insert("after".into(), json!(after));
         had_cursor = true;
     }
-    let result = dispatch_call(inventory, name, &arguments)?;
+    let write = WRITES.contains(&name);
+    if write {
+        let message = match arguments.as_object_mut().and_then(|o| o.remove("message")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(message)) => Some(message),
+            Some(_) => bail!("message must be a string"),
+        };
+        inventory.begin_write(message.as_deref())?;
+    }
+    let mut result = dispatch_call(inventory, name, &arguments)?;
     crate::paging::check_page(name, had_cursor, &result)?;
+    // A private item stays id and status only (convention 13.11).
+    if write
+        && result["status"] != "private"
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("changed".into(), inventory.changed()?);
+    }
     Ok(shape(name, result, p.content, true, &query))
 }
 

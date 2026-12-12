@@ -47,6 +47,9 @@ struct Args {
     /// Print the result as JSON, in the schema the MCP tool returns.
     #[arg(long, global = true)]
     json: bool,
+    /// Why: recorded with every event a writing command records.
+    #[arg(long, global = true, value_name = "TEXT")]
+    message: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -1080,6 +1083,19 @@ fn run() -> Result<()> {
         json: args.json,
         query: cli_query(&matches),
     };
+    let write = output.tool.is_some_and(|tool| mcp::WRITES.contains(&tool));
+    if args.message.is_some() && !write {
+        bail!(
+            "--message goes with a command that records events: {}",
+            operations::OPERATIONS
+                .iter()
+                .filter(|(tool, _)| mcp::WRITES.contains(tool))
+                .map(|(_, command)| *command)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let message = args.message;
     let command = args.command;
     let registry_result = match &command {
         Command::Models => Some(models::list()?),
@@ -1188,7 +1204,10 @@ fn run() -> Result<()> {
         policy::check_config_path(path)?;
         inventory.adapters = content::load_adapters(path)?;
     }
-    let result = match command {
+    if write {
+        inventory.begin_write(message.as_deref())?;
+    }
+    let mut result = match command {
         Command::Models
         | Command::Tools
         | Command::Schemes
@@ -1373,6 +1392,13 @@ fn run() -> Result<()> {
     if let Some(tool) = output.tool {
         paging::check_page(tool, had_cursor, &result)?;
     }
+    // A private item stays id and status only (convention 13.11).
+    if write
+        && result["status"] != "private"
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("changed".into(), inventory.changed()?);
+    }
     let failed = result["items"]
         .as_array()
         .is_some_and(|items| items.iter().any(|item| item["status"] == "failed"));
@@ -1516,7 +1542,11 @@ mod tests {
                 .try_fold(&cli, |parent, word| parent.find_subcommand(word))
                 .unwrap();
             assert!(command.get_about().is_some(), "{name} has no --help text");
-            let cli_args = cli_arguments(command);
+            let mut cli_args = cli_arguments(command);
+            // `--message` is global on the CLI and taken by every write (7.10).
+            if mcp::WRITES.contains(&name) {
+                cli_args.insert("message".to_owned());
+            }
             let mcp_args: BTreeSet<String> = tool["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()

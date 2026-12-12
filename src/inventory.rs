@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
@@ -177,6 +177,26 @@ impl Inventory {
         let db = Connection::open(&database)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(include_str!("schema.sql"))?;
+        let has_message: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_message {
+            db.execute_batch("ALTER TABLE events ADD COLUMN message TEXT;")?;
+        }
+        // Every event this connection writes carries the call's message and
+        // is counted for the result's `changed` (convention 7.10).
+        db.execute_batch(
+            "CREATE TEMP TABLE write_message (message TEXT NOT NULL);
+             CREATE TEMP TABLE written (id INTEGER PRIMARY KEY);
+             CREATE TEMP TRIGGER record_written AFTER INSERT ON main.events BEGIN
+                 UPDATE main.events SET message = (SELECT message FROM temp.write_message)
+                     WHERE id = NEW.id AND NEW.message IS NULL
+                     AND EXISTS (SELECT 1 FROM temp.write_message);
+                 INSERT OR IGNORE INTO temp.written (id) VALUES (NEW.id);
+             END;",
+        )?;
         db.execute_batch(crate::annotations::STORE_SCHEMA)?;
         crate::annotations::migrate(&db)?;
         let root_key = path_key(&root);
@@ -191,6 +211,41 @@ impl Inventory {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Start a write: events recorded from now carry `message`, and
+    /// `changed` counts them (convention 7.10).
+    pub(crate) fn begin_write(&self, message: Option<&str>) -> Result<()> {
+        self.db
+            .execute_batch("DELETE FROM temp.write_message; DELETE FROM temp.written;")?;
+        if let Some(message) = message {
+            let message = message.trim();
+            crate::limits::check(
+                "message length",
+                message.chars().count() as u64,
+                1,
+                crate::limits::MESSAGE,
+            )?;
+            ensure!(
+                !message.chars().any(char::is_control),
+                "message must be one line of text"
+            );
+            self.db.execute(
+                "INSERT INTO temp.write_message (message) VALUES (?1)",
+                [message],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What this write recorded, in the schema both faces share.
+    pub(crate) fn changed(&self) -> Result<Value> {
+        let (events, first, last): (i64, Option<i64>, Option<i64>) = self.db.query_row(
+            "SELECT count(*), min(id), max(id) FROM temp.written",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(json!({"events":events,"first_event_id":first,"last_event_id":last}))
     }
 
     pub(crate) fn scan_with_scope(&mut self, actor: &str, recursive: bool) -> Result<Value> {
@@ -289,6 +344,12 @@ impl Inventory {
                 return Err(error);
             }
         };
+        // The worker's events carry the message the queued run was given.
+        self.db.execute(
+            "INSERT INTO temp.write_message (message)
+             SELECT message FROM events WHERE root=?1 AND id=?2 AND message IS NOT NULL",
+            params![self.root_key, run],
+        )?;
         let (actor, options): (String, Option<String>) = self.db.query_row(
             "SELECT actor, after FROM events WHERE root=?1 AND id=?2",
             params![self.root_key, run],
@@ -813,7 +874,7 @@ impl Inventory {
     pub fn history(&self, before: i64, limit: u32) -> Result<Value> {
         let mut privacy = Privacy::default();
         let mut statement = self.db.prepare(
-            "SELECT id, COALESCE(run,id), actor, kind, path, strftime('%Y-%m-%dT%H:%M:%SZ', happened), before, after
+            "SELECT id, COALESCE(run,id), actor, kind, path, strftime('%Y-%m-%dT%H:%M:%SZ', happened), before, after, message
              FROM events WHERE root = ?1 AND (?2 = 0 OR id < ?2)
              AND kind != 'sensitive_detected' ORDER BY id DESC LIMIT ?3",
         )?;
@@ -847,6 +908,7 @@ impl Inventory {
                 "time": row.get::<_, String>(5)?,
                 "before": metadata(before)?,
                 "after": metadata(after)?,
+                "message": row.get::<_, Option<String>>(8)?,
             }));
         }
         let more = events.len() > limit as usize;

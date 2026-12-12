@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 /// Rows on one page of a list.
 pub(crate) const LIST: u64 = 100;
+/// Longest `message` a write may carry, in characters (convention 7.10).
+pub(crate) const MESSAGE: u64 = 1_000;
 /// Files in one annotation batch.
 pub(crate) const BATCH: u64 = 500;
 /// Days of history `prune` may keep.

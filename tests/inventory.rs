@@ -2878,3 +2878,74 @@ fn install_run_registers_the_server_it_prints() {
     assert!(String::from_utf8_lossy(&jsonc.stderr).contains("merge the printed setup by hand"));
     assert_eq!(fs::read_to_string(&opencode).unwrap(), "// comment\n{}");
 }
+
+#[test]
+fn writes_record_their_message_and_report_what_changed() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "first").unwrap();
+
+    // A CLI write carries --message into every event it records.
+    let indexed = fixture.run_args(&["index", "--message", "first look"]);
+    let changed = &indexed["changed"];
+    assert!(changed["events"].as_i64().unwrap() >= 2, "{indexed}");
+    let events = fixture.run("event list")["items"].clone();
+    let events = events.as_array().unwrap();
+    assert!(
+        events.iter().all(|event| event["message"] == "first look"),
+        "{events:?}"
+    );
+    assert_eq!(changed["last_event_id"], events[0]["event_id"], "{indexed}");
+
+    // Over MCP, a background scan's worker records the message it was given.
+    fs::write(fixture.path("b.txt"), "second").unwrap();
+    let started = fixture.mcp("start_index", json!({"message":"agent's look"}));
+    let run = started["run_id"].as_i64().unwrap().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while fixture.run_args(&["run", "show", &run])["status"] != "completed" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let latest = fixture.run("event list")["items"].clone();
+    let from_run: Vec<&Value> = latest
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["run_id"].to_string() == run)
+        .collect();
+    assert!(from_run.len() >= 2, "{latest}");
+    assert!(
+        from_run
+            .iter()
+            .all(|event| event["message"] == "agent's look"),
+        "{latest}"
+    );
+
+    // A write without a message records none and still reports its changes.
+    let quiet = fixture.run("index");
+    assert!(quiet["changed"]["events"].as_i64().unwrap() >= 2, "{quiet}");
+    assert!(
+        fixture.run("event list")["items"][0]
+            .get("message")
+            .is_none()
+    );
+
+    // Reads take no message; a message is one line of bounded length.
+    for (args, expected) in [
+        (vec!["status", "--message", "why"], "records events"),
+        (vec!["index", "--message", "two\nlines"], "one line"),
+    ] {
+        let refused = fixture.command().args(&args).output().unwrap();
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(expected),
+            "{refused:?}"
+        );
+    }
+    let long = "x".repeat(1_001);
+    let refused = fixture.mcp_response(&[], "index", json!({"message": long}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused.to_string().contains("between 1 and 1000"),
+        "{refused}"
+    );
+}
