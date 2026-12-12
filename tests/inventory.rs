@@ -2767,3 +2767,27 @@ fn an_agent_never_sees_a_key_variable_name() {
         "{stderr}"
     );
 }
+
+#[test]
+fn earlier_command_names_are_refused_with_the_new_one() {
+    let fixture = Fixture::new();
+    for (old, new) in [
+        ("files", "`filepnt files` is now `filepnt file list`"),
+        ("undo", "`filepnt undo` is now `filepnt plan revert`"),
+        (
+            "run-status",
+            "`filepnt run-status` is now `filepnt run show`",
+        ),
+        (
+            "save-standardized-tags",
+            "`filepnt save-standardized-tags` is now `filepnt task submit DIRECTORY --task standardize_tags`",
+        ),
+    ] {
+        let refused = fixture.command().arg(old).output().unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{old}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(new),
+            "{old}: {refused:?}"
+        );
+    }
+}
