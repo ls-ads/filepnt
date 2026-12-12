@@ -32,6 +32,11 @@ impl Fixture {
         self.0.join("os").join("config").join("filepnt")
     }
 
+    /// The folder the test scheduler seam registers jobs in.
+    pub fn scheduler_dir(&self) -> PathBuf {
+        self.0.join("scheduler")
+    }
+
     pub fn write_config(&self, text: &str) {
         fs::create_dir_all(self.config_dir()).unwrap();
         fs::write(self.config_dir().join("config.ini"), text).unwrap();
@@ -58,6 +63,8 @@ impl Fixture {
             .env("FILEPNT_TEST_OS_HOME", self.0.join("os"))
             // The person at a terminal, unless a test says it is a script.
             .env("FILEPNT_TEST_TERMINAL", "1")
+            // Jobs register here, never in this machine's scheduler.
+            .env("FILEPNT_TEST_SCHEDULER", self.scheduler_dir())
             .arg("--root")
             .arg(self.0.join("root"))
             .arg("--db")
