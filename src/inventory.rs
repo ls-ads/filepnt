@@ -30,6 +30,9 @@ pub struct Inventory {
     /// Whether a scan compares a quick hash of each file whose size and
     /// times are unchanged, to see content that changed in place (JOB-002).
     pub(crate) quick_hash: bool,
+    /// Whether the agent reading has no content: a file kept from the
+    /// person's fields then shows as a processed one does (IFACE-027).
+    pub(crate) blind: bool,
 }
 
 /// Open a database only to read its schema: immutable, so SQLite writes no
@@ -367,6 +370,7 @@ impl Inventory {
             database,
             adapters: crate::content::Adapters::default(),
             agent: false,
+            blind: false,
             refusal,
             quick_hash: false,
         })
@@ -920,6 +924,18 @@ impl Inventory {
                 Some(data) if own && !private && !sensitive => Some(serde_json::from_str(&data)?),
                 _ => None,
             };
+            // To an agent without content, a file kept from the person's
+            // fields shows as current, as a processed one does (IFACE-027).
+            let kept = self.blind
+                && !private
+                && !sensitive
+                && match crate::annotations::identity(&metadata) {
+                    Ok(identity) => !Store::Main(&self.db)
+                        .lookup(&identity, &self.root.join(&path), None, &self.root)?
+                        .held("", &crate::annotations::FIELDS)
+                        .is_empty(),
+                    Err(_) => false,
+                };
             let record = Record {
                 id: row.get(0)?,
                 path,
@@ -927,6 +943,7 @@ impl Inventory {
                 private,
                 sensitive,
                 annotation,
+                kept,
             };
             if !visit(record)? {
                 break;
@@ -1243,6 +1260,8 @@ pub(crate) struct Record {
     private: bool,
     sensitive: bool,
     annotation: Option<Value>,
+    /// Kept from the person's fields, to an agent without content.
+    kept: bool,
 }
 
 impl Record {
@@ -1253,6 +1272,7 @@ impl Record {
             "sensitive"
         } else {
             match &self.annotation {
+                _ if self.kept => "current",
                 None => "missing",
                 Some(data) if is_current(data, &self.metadata) => "current",
                 Some(_) => "stale",

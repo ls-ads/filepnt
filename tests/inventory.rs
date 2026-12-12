@@ -27,11 +27,11 @@ fn default_database_is_shared_across_roots_and_keeps_inventories_scoped() {
     fs::write(secondary.join("two.txt"), "two").unwrap();
     let run = |root: &Path, subcommand: &str| -> Value {
         let output = json_command()
-            .env("LOCALAPPDATA", &data)
-            .env("HOME", &data)
-            .env("XDG_DATA_HOME", &data)
-            .env("APPDATA", &data)
-            .env("XDG_CONFIG_HOME", &data)
+            .home_in("LOCALAPPDATA", &data)
+            .home_in("HOME", &data)
+            .home_in("XDG_DATA_HOME", &data)
+            .home_in("APPDATA", &data)
+            .home_in("XDG_CONFIG_HOME", &data)
             .args(subcommand.split(' '))
             .arg(root)
             .output()
@@ -566,9 +566,9 @@ fn protected_model_calls_require_a_registered_private_profile() {
     let command = || {
         let mut command = json_command();
         command
-            .env("LOCALAPPDATA", &data)
-            .env("HOME", &data)
-            .env("XDG_DATA_HOME", &data)
+            .home_in("LOCALAPPDATA", &data)
+            .home_in("HOME", &data)
+            .home_in("XDG_DATA_HOME", &data)
             .env("FILEPNT_HOME", &data);
         command
     };
@@ -1543,9 +1543,9 @@ fn mcp_powers_are_refused_by_name_and_content_needs_a_grant() {
     let data = fixture.0.join("data");
     let isolated = |command: &mut Command| {
         command
-            .env("LOCALAPPDATA", &data)
-            .env("HOME", &data)
-            .env("XDG_DATA_HOME", &data)
+            .home_in("LOCALAPPDATA", &data)
+            .home_in("HOME", &data)
+            .home_in("XDG_DATA_HOME", &data)
             .env("FILEPNT_HOME", &data);
     };
     let mut configure = json_command();
@@ -2094,9 +2094,9 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
         fixture
             .command()
             .env("FILEPNT_HOME", decoy.join("home"))
-            .env("APPDATA", decoy.join("appdata"))
-            .env("XDG_CONFIG_HOME", decoy.join("xdg"))
-            .env("HOME", decoy.join("unix"))
+            .home_in("APPDATA", decoy.join("appdata"))
+            .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
+            .home_in("HOME", decoy.join("unix"))
             .args(["mcp", "--allow-content"])
             .stdin(Stdio::null()),
     );
@@ -2110,9 +2110,9 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
         fixture
             .command()
             .env_remove("FILEPNT_HOME")
-            .env("APPDATA", decoy.join("appdata"))
-            .env("XDG_CONFIG_HOME", decoy.join("xdg"))
-            .env("HOME", decoy.join("unix"))
+            .home_in("APPDATA", decoy.join("appdata"))
+            .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
+            .home_in("HOME", decoy.join("unix"))
             .args(["mcp", "--allow-content"])
             .stdin(Stdio::null()),
     );
@@ -2215,11 +2215,11 @@ fn earlier_registry_and_folder_names_are_migrated() {
     // Starting the MCP server renames and creates nothing of the person's.
     let mut server = json_command()
         .env_remove("FILEPNT_HOME")
-        .env("LOCALAPPDATA", &local)
-        .env("XDG_DATA_HOME", &local)
-        .env("HOME", &local)
-        .env("APPDATA", &local)
-        .env("XDG_CONFIG_HOME", &local)
+        .home_in("LOCALAPPDATA", &local)
+        .home_in("XDG_DATA_HOME", &local)
+        .home_in("HOME", &local)
+        .home_in("APPDATA", &local)
+        .home_in("XDG_CONFIG_HOME", &local)
         .arg("mcp")
         .arg(fixture.path(""))
         .stdin(Stdio::piped())
@@ -2249,11 +2249,11 @@ fn earlier_registry_and_folder_names_are_migrated() {
         let output = json_command()
             .env_remove("FILEPNT_HOME")
             .env("FILEPNT_TEST_TERMINAL", "1")
-            .env("LOCALAPPDATA", &local)
-            .env("XDG_DATA_HOME", &local)
-            .env("HOME", &local)
-            .env("APPDATA", &local)
-            .env("XDG_CONFIG_HOME", &local)
+            .home_in("LOCALAPPDATA", &local)
+            .home_in("XDG_DATA_HOME", &local)
+            .home_in("HOME", &local)
+            .home_in("APPDATA", &local)
+            .home_in("XDG_CONFIG_HOME", &local)
             .args(words)
             .arg(fixture.path(""))
             .output()
@@ -2317,11 +2317,11 @@ fn earlier_config_and_data_folders_in_two_places_are_renamed_only_by_the_persons
         command
             .env_remove("FILEPNT_HOME")
             .env_remove("FILEPNT_TEST_TERMINAL")
-            .env("APPDATA", &roaming)
-            .env("XDG_CONFIG_HOME", &roaming)
-            .env("LOCALAPPDATA", &local)
-            .env("XDG_DATA_HOME", &local)
-            .env("HOME", &home)
+            .home_in("APPDATA", &roaming)
+            .home_in("XDG_CONFIG_HOME", &roaming)
+            .home_in("LOCALAPPDATA", &local)
+            .home_in("XDG_DATA_HOME", &local)
+            .home_in("HOME", &home)
             .arg("--root")
             .arg(fixture.path(""));
         if terminal {
@@ -3104,8 +3104,9 @@ fn the_persons_fields_carry_forward_to_the_next_revision() {
         batch.to_string().contains("written by the person"),
         "{batch}"
     );
-    // Without content the kept file answers as a saved one would: it says
-    // nothing of who wrote which field (AUG-006).
+    // Without content the kept file answers as a saved one would: a
+    // pending run passes it as done, and says nothing of who wrote which
+    // field (AUG-006, IFACE-027).
     let without = fixture.mcp_response(
         &["--allow-annotate"],
         "annotate_files",
@@ -3114,9 +3115,21 @@ fn the_persons_fields_carry_forward_to_the_next_revision() {
     let items: Value =
         serde_json::from_str(without["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
-        items["items"][0],
-        json!({"file_id":1,"status":"processed"}),
+        items,
+        json!({"budget_reached":false,"items":[],"next_cursor":null,"processed":0,"skipped":1}),
         "{items}"
+    );
+    let unpended = fixture.mcp_response(
+        &["--allow-annotate"],
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize"}),
+    );
+    let unpended: Value =
+        serde_json::from_str(unpended["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        unpended["items"][0],
+        json!({"file_id":1,"status":"processed"}),
+        "{unpended}"
     );
     // The person's run shows what it would replace, as for one revision.
     let plan = fixture.run_args(&["file", "tag", "1", "--model", "fake", "--plan"]);

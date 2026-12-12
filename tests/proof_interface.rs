@@ -393,7 +393,10 @@ fn json_output_equals_the_mcp_result_for_every_read() {
     assert!(person["database"].is_string(), "{person}");
     assert_eq!(person["annotations_waiting"], 0, "{person}");
     person.as_object_mut().unwrap().remove("database");
-    person.as_object_mut().unwrap().remove("annotations_waiting");
+    person
+        .as_object_mut()
+        .unwrap()
+        .remove("annotations_waiting");
     assert_eq!(person, fixture.mcp("status", json!({})));
 }
 
@@ -935,6 +938,7 @@ fn install_run_finds_the_host_only_in_absolute_path_folders() {
         }
     }
     let mut command = fixture.command();
+    command.current_dir(&project);
     set_path(
         &mut command,
         &fixture.0,
@@ -945,7 +949,6 @@ fn install_run_finds_the_host_only_in_absolute_path_folders() {
         ],
     );
     command
-        .current_dir(&project)
         .args(["install", "mcp-claude-code"])
         .arg(&served)
         .arg("--run");

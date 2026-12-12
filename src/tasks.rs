@@ -331,12 +331,15 @@ impl Runner {
 
 /// Run `tasks` on one file. Caller tasks return the prompt, excerpt and
 /// schema; model runs save the result directly.
+/// A file kept from the person's fields is never sent; its estimate is
+/// added to `charged`, so a budget runs out as if it had been (IFACE-027).
 fn process(
     inventory: &Inventory,
     file: i64,
     tasks: &Tasks,
     runner: &mut Runner,
     actor: &str,
+    charged: &mut u64,
 ) -> Result<Value> {
     let (path, _) = inventory.indexed_path(file)?;
     let private = inventory.is_private_path(Path::new(&path))?;
@@ -386,6 +389,7 @@ fn process(
     let fields: Vec<&'static str> = tasks.fields().collect();
     let held = inventory.hand_written(file, &fields, !crate::annotations::is_person(actor))?;
     if !held.is_empty() && !crate::annotations::is_person(actor) {
+        *charged += ((prompt.len() + context.to_string().len()) / 4).max(1) as u64;
         return Err(inventory.keep(Path::new(&path), actor, &held)?);
     }
     if client.is_none() {
@@ -436,7 +440,7 @@ pub(crate) fn run(
         models::select(&options.model, true)?;
     }
     let mut runner = Runner::new(&options.model)?;
-    process(inventory, file, &tasks, &mut runner, actor)
+    process(inventory, file, &tasks, &mut runner, actor, &mut 0)
 }
 
 /// Ask the person at the terminal before replacing what they wrote by hand.
@@ -565,7 +569,16 @@ fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>
                 .and_then(|item: &Value| item["file_id"].as_i64());
             break;
         }
-        if !eligible(inventory, &mut privacy, batch, false, &path, &metadata)? {
+        if !eligible(
+            inventory,
+            &mut privacy,
+            batch,
+            false,
+            false,
+            file,
+            &path,
+            &metadata,
+        )? {
             continue;
         }
         let fields = inventory.hand_written(file, &wanted, false)?;
@@ -589,11 +602,16 @@ fn candidates(inventory: &Inventory, after: i64) -> Result<Vec<(i64, String, Val
 }
 
 /// Whether a batch processes this file, before reading it.
+/// For an agent without content (`guarded`) a file kept from the person's
+/// fields is done, as a processed one is (IFACE-027).
+#[allow(clippy::too_many_arguments)]
 fn eligible(
     inventory: &Inventory,
     privacy: &mut annotations::Privacy,
     batch: &BatchOptions,
     caller: bool,
+    guarded: bool,
+    file: i64,
     path: &str,
     metadata: &Value,
 ) -> Result<bool> {
@@ -625,7 +643,13 @@ fn eligible(
                 }),
             Err(_) => true,
         };
-        if done {
+        if done
+            || (guarded
+                && !(caller && store.is_private())
+                && !inventory
+                    .hand_written(file, &fields(&batch.tasks), true)?
+                    .is_empty())
+        {
             return Ok(false);
         }
     }
@@ -716,19 +740,32 @@ fn run_within(
     let mut kept = 0;
     let mut next_after = None;
     let mut budget_reached = false;
+    let mut charged = 0;
     for (file, path, metadata) in candidates(inventory, batch.after)? {
         if results.len() as u32 == batch.limit {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
             break;
         }
         if let Some(budget) = batch.budget_tokens
-            && runner.tokens_used() >= budget
+            && runner.tokens_used() + charged >= budget
         {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
             budget_reached = true;
             break;
         }
-        if !eligible(inventory, &mut privacy, &batch, caller, &path, &metadata)? {
+        // Only for an agent without content: one with content is told the
+        // file was kept, since it can read the person's fields anyway.
+        let guarded = !annotations::is_person(actor) && inventory.blind;
+        if !eligible(
+            inventory,
+            &mut privacy,
+            &batch,
+            caller,
+            guarded,
+            file,
+            &path,
+            &metadata,
+        )? {
             skipped += 1;
             continue;
         }
@@ -741,7 +778,15 @@ fn run_within(
             kept += 1;
             continue;
         }
-        let result = process(inventory, file, &batch.tasks, &mut runner, actor).unwrap_or_else(
+        let result = process(
+            inventory,
+            file,
+            &batch.tasks,
+            &mut runner,
+            actor,
+            &mut charged,
+        )
+        .unwrap_or_else(
             |error| json!({"status":"failed","file_id":file,"error":format!("{error:#}")}),
         );
         // A file found sensitive while reading is skipped like a marked one.
@@ -756,7 +801,7 @@ fn run_within(
         output["kept_unconfirmed"] = json!(kept);
     }
     if let Runner::Model { .. } = runner {
-        output["tokens_used"] = json!(runner.tokens_used());
+        output["tokens_used"] = json!(runner.tokens_used() + charged);
         output["budget_reached"] = json!(budget_reached);
     }
     if let Runner::Caller = runner {

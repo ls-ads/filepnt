@@ -58,7 +58,7 @@ fn output_with(
     let mut command = fixture.command();
     set_path(&mut command, &fixture.0, &[Path::new(on_path)]);
     for (name, value) in env {
-        command.env(name, value);
+        set_env(&mut command, name, value);
     }
     command.args(args).output().unwrap()
 }
@@ -214,7 +214,7 @@ fn mcp_session(
     fixture.ensure_inventory();
     let mut command = fixture.command();
     for (name, value) in env {
-        command.env(name, value);
+        set_env(&mut command, name, value);
     }
     let mut server = command
         .arg("mcp")
@@ -2412,4 +2412,109 @@ fn an_unfinished_upgrade_keeps_agents_refused_until_the_person_finishes_it() {
     assert!(kept_paths(&fixture, "Mine, upgraded.")[0].is_some());
     let served = fixture.mcp_response(&[], "list_files", json!({}));
     assert!(served["result"]["isError"].is_null(), "{served}");
+}
+
+/// Without content, a file kept from the person's fields answers as a
+/// processed one in every answer: a budget runs out on it alike, `pending`
+/// passes it alike, `list_files` shows it alike, and only files the run
+/// took up count toward the ten that give totals (IFACE-027).
+#[test]
+fn without_content_a_kept_file_is_alike_in_budget_pending_status_and_totals() {
+    let made = |by_hand: bool| -> Fixture {
+        let fixture = Fixture::new();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(fixture.path(name), format!("the note {name}")).unwrap();
+        }
+        with_fake_model(&fixture);
+        fixture.run("index");
+        if by_hand {
+            by_hand_at(&fixture, "a.txt", "Mine, a.");
+        }
+        fixture
+    };
+    let agent_in = |fixture: &Fixture, name: &str, arguments: Value| -> Value {
+        let response = fixture.mcp_response(&["--allow-annotate"], name, arguments);
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    // A budget of one token: the kept file a.txt spends it as a sent a.txt
+    // does, so both runs take up one file and stop alike.
+    let budget = json!({"model":"fake","tasks":"summarize","budget_tokens":1,"limit":2});
+    let sent = made(false);
+    let from_sent = agent_in(&sent, "annotate_files", budget.clone());
+    let fixture = made(true);
+    let from_kept = agent_in(&fixture, "annotate_files", budget);
+    assert_eq!(
+        without_ids(from_kept.clone()),
+        without_ids(from_sent.clone()),
+        "{from_kept} {from_sent}"
+    );
+    assert_eq!(from_kept["budget_reached"], true, "{from_kept}");
+    let agent = |name: &str, arguments: Value| agent_in(&fixture, name, arguments);
+    let after_a = id_of(&fixture, "a.txt");
+    agent(
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","limit":2}),
+    );
+    // The kept file is done for `pending`, as the processed one is.
+    let pending = agent(
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","pending":true}),
+    );
+    let ids: Vec<i64> = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["file_id"].as_i64())
+        .collect();
+    assert!(!ids.contains(&after_a), "{pending}");
+    assert!(!ids.contains(&id_of(&fixture, "b.txt")), "{pending}");
+    // And shown as current, as the processed one is, even once its file
+    // changes the person's record to an earlier revision.
+    append(&fixture.path("a.txt"), ", edited");
+    fixture.run("index");
+    let files = agent("list_files", json!({"fields":["path","annotation_status"]}));
+    let status = |name: &str| -> Value {
+        files["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == name)
+            .map(|item| item["annotation_status"].clone())
+            .unwrap()
+    };
+    assert_eq!(status("a.txt"), status("b.txt"), "{files}");
+    assert_eq!(status("a.txt"), "current", "{files}");
+}
+
+/// Private items do not pad the ten files that give a run's totals: one
+/// file taken up among ten private ones gives none (IFACE-027).
+#[test]
+fn without_content_private_items_do_not_count_toward_totals() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("private")).unwrap();
+    for index in 0..10 {
+        fs::write(fixture.path(&format!("private/p{index}.txt")), "private").unwrap();
+    }
+    fs::write(fixture.path("open.txt"), "an open note").unwrap();
+    with_fake_model(&fixture);
+    let private = fixture.path("private");
+    fixture.run_args(&["folder", "private", private.to_str().unwrap()]);
+    // The folder has its store, as once the person annotated in it, so an
+    // agent's run lists its files instead of skipping them.
+    rusqlite::Connection::open(private.join(".filepnt-private/annotations.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=0;")
+        .unwrap();
+    fixture.run_args(&["index", "--recursive"]);
+    let response = fixture.mcp_response(
+        &["--allow-annotate"],
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","recursive":true}),
+    );
+    let batch: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch["items"].as_array().unwrap().len(), 11, "{batch}");
+    assert!(batch.get("tokens_used").is_none(), "{batch}");
+    assert!(batch.get("changed").is_none(), "{batch}");
 }

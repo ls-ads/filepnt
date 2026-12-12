@@ -18,7 +18,9 @@ When the person runs a model over a field they wrote by hand, their text is kept
 
 ## Annotating without content
 
-An agent's or a script's run decides what it may not replace before it sends anything: a file whose fields for the task the person wrote is not sent to the model. Without `--allow-content`, an agent cannot tell which fields are the person's: such a file answers `processed` as a saved one does, annotation events name no actor, annotations show no history or version, and a run of fewer than ten files gives no event or token totals.
+An agent's or a script's run decides what it may not replace before it sends anything: a file whose fields for the task the person wrote is not sent to the model. Without `--allow-content`, an agent cannot tell which fields are the person's: such a file answers `processed` as a saved one does. It is charged its estimated tokens against `--budget-tokens`, counts as done for `pending`, and shows `current` in `list_files` and `search`. Annotation events name no actor, and annotations show no history or version. A run that took up fewer than ten files gives no event or token totals; private, unreadable and skipped files do not count toward the ten.
+
+Known limit: a file kept this way is never sent, so its answer comes back sooner than a sent one, and it succeeds when the model's endpoint is down where a sent file fails. An agent that times its calls or watches the endpoint can tell the two apart.
 
 An agent granted `--allow-annotate` without `--allow-content` can have file text sent to the person's own registered model on a loopback endpoint, and gets back only statuses and counts, never the text or what the model said.
 

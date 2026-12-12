@@ -70,32 +70,152 @@ fn no_test_can_reach_a_real_host_program_or_the_persons_settings() {
     let _ = fs::remove_dir_all(&sandbox);
 }
 
+/// The part of a source file inside `mod tests { ... }`, by its braces,
+/// skipping string literals and comments.
+fn test_modules(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("#[cfg(test)]\nmod ") {
+        let start = from + at;
+        let Some(open) = text[start..].find('{') else {
+            break;
+        };
+        let bytes = text.as_bytes();
+        let (mut depth, mut index) = (0usize, start + open);
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != b'"' {
+                        if bytes[index] == b'\\' {
+                            index += 1;
+                        }
+                        index += 1;
+                    }
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        found.push(&text[start..index.min(text.len())]);
+        from = index.min(text.len());
+    }
+    found
+}
+
+/// Every Rust file under `folder`, subfolders included.
+fn rust_files(folder: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(rust_files(&path));
+        } else if path.extension() == Some(OsStr::new("rs")) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 #[test]
 fn every_test_starts_filepnt_through_the_sandbox() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    // Outside the shared helper no test starts a program, names the binary,
-    // sets PATH or an editor, or clears the environment: those go through
-    // the helper, which keeps them inside the sandbox.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Outside the shared helper no test starts a program (under any name),
+    // names the binary, sets a protected variable (in any case) or one named
+    // at run time, or clears the environment: those go through the helper,
+    // which keeps them inside the sandbox.
+    let protected: Vec<String> = PROTECTED.iter().map(|name| regex::escape(name)).collect();
     let forbidden = [
-        concat!("Command", "::new"),
-        concat!("CARGO_BIN_", "EXE_filepnt"),
-        concat!("BINA", "RY"),
-        concat!("\"PA", "TH\""),
-        concat!("VIS", "UAL"),
-        concat!("EDI", "TOR"),
-        concat!("env_", "clear"),
+        regex::Regex::new(r"Command\s*::\s*new").unwrap(),
+        regex::Regex::new(r"\bCommand\s+as\b").unwrap(),
+        regex::Regex::new(concat!("CARGO_BIN_", "EXE")).unwrap(),
+        regex::Regex::new(concat!(r"\bBINA", r"RY\b")).unwrap(),
+        regex::Regex::new(concat!("env_", "clear")).unwrap(),
+        regex::Regex::new(r"\.envs\s*\(").unwrap(),
+        regex::Regex::new(r#"\.env\s*\(\s*[^"\s]"#).unwrap(),
+        regex::Regex::new(&format!(r#"(?i)\.env\s*\(\s*"({})""#, protected.join("|"))).unwrap(),
+        regex::Regex::new(&format!("({}|{})", OPENERS[0], OPENERS[1])).unwrap(),
     ];
     let mut checked = 0;
-    for entry in fs::read_dir(&tests).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension() != Some(OsStr::new("rs")) {
+    for path in rust_files(&manifest.join("tests")) {
+        let text = fs::read_to_string(&path).unwrap();
+        if path.ends_with(Path::new("common").join("mod.rs")) {
+            // The helper itself: one program start, one cleared environment,
+            // and variables named at run time only where it checks them.
+            let count =
+                |pattern: &str| regex::Regex::new(pattern).unwrap().find_iter(&text).count();
+            assert_eq!(
+                count(r"Command\s*::\s*new"),
+                1,
+                "the helper starts a new program"
+            );
+            assert_eq!(count(concat!("env_", "clear")), 1, "{path:?}");
+            assert_eq!(
+                count(r#"\.env\s*\(\s*[^"\s]"#),
+                3,
+                "the helper sets a new variable"
+            );
+            assert_eq!(count(r"\bCommand\s+as\b"), 0, "{path:?}");
+            checked += 1;
             continue;
         }
-        let text = fs::read_to_string(&path).unwrap();
-        for pattern in forbidden {
-            assert!(!text.contains(pattern), "{path:?} uses {pattern}");
+        if path.ends_with("sandbox.rs") {
+            continue;
+        }
+        for pattern in &forbidden {
+            assert!(
+                !pattern.is_match(&text),
+                "{path:?} matches {pattern}: {:?}",
+                pattern.find(&text).map(|found| found.as_str())
+            );
         }
         checked += 1;
     }
-    assert!(checked >= 6, "only {checked} test files read");
+    assert!(checked >= 7, "only {checked} test files read");
+    // Unit tests in the source start no program and change no variable.
+    let mut modules = 0;
+    for path in rust_files(&manifest.join("src")) {
+        let text = fs::read_to_string(&path).unwrap();
+        for module in test_modules(&text) {
+            for pattern in [
+                r"Command\s*::\s*new",
+                r"\bCommand\s+as\b",
+                r"set_var",
+                r"remove_var",
+                r"\.envs?\s*\(",
+            ] {
+                assert!(
+                    !regex::Regex::new(pattern).unwrap().is_match(module),
+                    "a unit test in {path:?} matches {pattern}"
+                );
+            }
+            modules += 1;
+        }
+    }
+    assert!(modules >= 5, "only {modules} unit test modules read");
+}
+
+/// The guard finds what it looks for, so its passing means something.
+#[test]
+fn the_guard_finds_a_test_module_and_its_end() {
+    let text =
+        "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() { let s = \"}\"; }\n}\nfn after() {}\n";
+    let modules = test_modules(text);
+    assert_eq!(modules.len(), 1);
+    assert!(modules[0].contains("fn b"));
+    assert!(!modules[0].contains("after"));
+    assert!(protected("Path") && protected("path") && protected("UserProfile"));
+    assert!(!protected("FILEPNT_HOME"));
 }

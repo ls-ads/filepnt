@@ -930,8 +930,9 @@ fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_js
 
 /// Perform what `install` prints (convention 4, `--run`): say what will
 /// change, set the allowance (typed confirmation), then register the server.
-/// The first file named `name` in a PATH folder given as an absolute path.
-/// On Windows `name.exe` and then `name.cmd`, the form npm installs.
+/// The first file named `name` in a PATH folder given as an absolute path
+/// on this machine. On Windows `name.exe` and then `name.cmd`, the form npm
+/// installs, in that fixed order whatever PATHEXT says (IFACE-033).
 fn host_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let names = if cfg!(windows) {
@@ -940,9 +941,23 @@ fn host_on_path(name: &str) -> Option<PathBuf> {
         vec![name.to_owned()]
     };
     std::env::split_paths(&path)
-        .filter(|folder| folder.is_absolute())
+        .filter(|folder| searched(folder))
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .find(|candidate| is_program(candidate))
+}
+
+/// Whether `install --run` looks in a PATH folder: an absolute path on this
+/// machine, never relative and never a network share (UNC), where anyone
+/// with the share could put a host program (IFACE-033).
+fn searched(folder: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    folder.is_absolute()
+        && !matches!(
+            folder.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+        && !folder.to_string_lossy().starts_with("//")
 }
 
 #[cfg(unix)]
@@ -1779,6 +1794,22 @@ mod tests {
             }
         }
         assert_eq!(single, SINGLE_WORD, "undocumented single-word commands");
+    }
+
+    /// `install --run` looks only in absolute local PATH folders: never a
+    /// relative one or a network share (IFACE-033).
+    #[test]
+    fn install_run_searches_no_relative_folder_or_network_share() {
+        assert!(!searched(Path::new(".")));
+        assert!(!searched(Path::new("tools")));
+        assert!(!searched(Path::new("//server/share/bin")));
+        if cfg!(windows) {
+            assert!(searched(Path::new(r"C:\Tools")));
+            assert!(!searched(Path::new(r"\\server\share\bin")));
+            assert!(!searched(Path::new(r"\\?\UNC\server\share\bin")));
+        } else {
+            assert!(searched(Path::new("/usr/local/bin")));
+        }
     }
 
     #[test]

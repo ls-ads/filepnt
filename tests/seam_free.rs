@@ -6,6 +6,8 @@
 
 mod common;
 
+use common::HomeIn;
+
 use std::{
     fs,
     process::Stdio,
@@ -43,9 +45,9 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
         command
             .env("FILEPNT_TEST_OS_HOME", decoy.join("seam"))
             .env("FILEPNT_HOME", decoy.join("home"))
-            .env("APPDATA", decoy.join("appdata"))
-            .env("XDG_CONFIG_HOME", decoy.join("xdg"))
-            .env("HOME", decoy.join("unix"))
+            .home_in("APPDATA", decoy.join("appdata"))
+            .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
+            .home_in("HOME", decoy.join("unix"))
             .arg("--root")
             .arg(&root)
             .arg("--db")

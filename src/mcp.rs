@@ -900,7 +900,8 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
     }
     // Without content a run's answer is the same whether or not the person
     // wrote a field it would replace (AUG-006): a result kept from their
-    // fields answers as a processed one.
+    // fields answers as a processed one, and lists show it so.
+    inventory.blind = !p.content;
     let mut result = match dispatch_call(inventory, name, &arguments) {
         Err(error)
             if !p.content
@@ -970,10 +971,17 @@ fn alike_without_content(name: &str, result: &mut Value) {
     match name {
         _ if ANNOTATING_ONE.contains(&name) => processed(result),
         "annotate_files" => {
+            // Only files the run took up count toward the threshold: a
+            // private or unreadable item pads nothing (IFACE-027).
             let count = match object.get_mut("items").and_then(Value::as_array_mut) {
                 Some(items) => {
                     items.iter_mut().for_each(processed);
-                    items.len()
+                    items
+                        .iter()
+                        .filter(|item| {
+                            matches!(item["status"].as_str(), Some("processed" | "failed"))
+                        })
+                        .count()
                 }
                 None => 0,
             };

@@ -203,8 +203,81 @@ pub fn binary_path() -> &'static Path {
     Path::new(BINARY)
 }
 
+/// Variables only the helper sets: each could lead a program to the
+/// person's own programs, settings or folders. Windows ignores case in them.
+pub const PROTECTED: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
+    "VISUAL",
+    "EDITOR",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
+/// Whether `name` is one of the variables only the helper sets.
+pub fn protected(name: &str) -> bool {
+    PROTECTED
+        .iter()
+        .any(|protected| protected.eq_ignore_ascii_case(name))
+}
+
+/// Variables that name the person's folders: a test may point them only at
+/// a folder of its own, through `home_in`.
+pub const FOLDERS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
+/// Point one of the person's folder variables at a folder inside a test's
+/// own temporary folder, never anywhere of the person's (CORE-003).
+pub trait HomeIn {
+    fn home_in(&mut self, name: &str, folder: impl AsRef<Path>) -> &mut Self;
+}
+
+impl HomeIn for Command {
+    fn home_in(&mut self, name: &str, folder: impl AsRef<Path>) -> &mut Self {
+        let folder = folder.as_ref();
+        assert!(
+            FOLDERS.iter().any(|known| known.eq_ignore_ascii_case(name)),
+            "{name} is not a folder variable"
+        );
+        let temporary = std::env::temp_dir();
+        let own = folder
+            .strip_prefix(&temporary)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("filepnt-"));
+        assert!(own, "{folder:?} is not inside a test's own folder");
+        self.env(name, folder)
+    }
+}
+
+/// Set a variable a test names at run time; never one the helper keeps
+/// inside the sandbox (CORE-003).
+pub fn set_env(command: &mut Command, name: &str, value: impl AsRef<std::ffi::OsStr>) {
+    assert!(!protected(name), "{name} is set only by the sandbox helper");
+    command.env(name, value);
+}
+
 /// Put `entries` on the command's PATH in place of the sandbox's own: each
-/// is a folder inside `sandbox`, or relative with no `..`, so no test can
+/// is a folder inside `sandbox`, or relative with no `..` and resolved
+/// against a current folder the test set inside `sandbox`, so no test can
 /// reach a program of the person's (CORE-003).
 pub fn set_path(command: &mut Command, sandbox: &Path, entries: &[&Path]) {
     for entry in entries {
@@ -219,6 +292,12 @@ pub fn set_path(command: &mut Command, sandbox: &Path, entries: &[&Path]) {
                     .components()
                     .any(|part| matches!(part, std::path::Component::ParentDir)),
                 "{entry:?} leaves the sandbox"
+            );
+            assert!(
+                command
+                    .get_current_dir()
+                    .is_some_and(|folder| folder.is_absolute() && folder.starts_with(sandbox)),
+                "a relative PATH entry needs a current folder set inside the sandbox first"
             );
         }
     }
