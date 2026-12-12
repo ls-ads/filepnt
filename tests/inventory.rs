@@ -98,6 +98,37 @@ fn photo_presets_move_and_restore_the_original_path() {
     assert_eq!(fs::read(fixture.path("photo.tiff")).unwrap(), photo);
 }
 
+/// An organize move takes the file's record with it in the same step: the
+/// file is shown annotated at its new path before any scan (AUG-007).
+#[test]
+fn a_planned_move_takes_the_files_record_with_it() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("photo.tiff"), exif_fixture()).unwrap();
+    fixture.run("index");
+    let id = fixture.run_args(&["file", "list"])["items"][0]["file_id"].to_string();
+    let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+    set_by_hand(
+        &fixture,
+        &id,
+        json!({"summary":"Mine, moved.","model":"s","revision":revision}),
+    );
+    let plan = fixture.run_args(&["organization", "plan", "--scheme", "photo-date"]);
+    let plan_id = plan["plan_id"].as_i64().unwrap().to_string();
+    assert_eq!(
+        fixture.run_args(&["plan", "apply", &plan_id])["status"],
+        "applied"
+    );
+    let files = fixture.run_args(&["file", "list", "--fields", "path,annotation_status,summary"]);
+    let item = &files["items"][0];
+    assert_eq!(
+        item["path"].as_str().unwrap().replace('\\', "/"),
+        "2024/03/19/Maker/Model/photo.tiff",
+        "{files}"
+    );
+    assert_eq!(item["annotation_status"], "current", "{files}");
+    assert_eq!(item["summary"], "Mine, moved.", "{files}");
+}
+
 #[test]
 fn changed_and_occupied_move_destinations_are_rejected() {
     let fixture = Fixture::new();

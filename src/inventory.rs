@@ -341,9 +341,10 @@ impl Inventory {
         db.execute_batch(crate::annotations::STORE_SCHEMA)?;
         // Only the CLI migrates (MCP-002); an agent's open found nothing to do.
         if upgrade {
-            let added = crate::annotations::add_path_column(&db)?;
             crate::annotations::migrate(&db)?;
-            crate::annotations::record_paths(&db, added)?;
+            if !crate::annotations::upgraded(&db)? {
+                crate::annotations::upgrade_stores(&db, None)?;
+            }
         }
         let root_key = path_key(&root);
         // A folder's first index is the person's: over MCP, a folder never
@@ -584,6 +585,13 @@ impl Inventory {
     }
 
     fn snapshot(&mut self, run: i64, actor: &str, recursive: bool) -> Result<u64> {
+        // The person's scan is where a file's records follow it (AUG-007).
+        let person = crate::annotations::is_person(actor) && !self.agent;
+        let before = if person {
+            crate::annotations::creation_times(&self.db, &self.root_key)?
+        } else {
+            Default::default()
+        };
         // Hold the writer reservation from walk through publication. Readers see
         // the previous completed inventory while this transaction is open.
         let tx = self
@@ -856,6 +864,10 @@ impl Inventory {
             params![self.root_key, run, actor, json!({"files":count}).to_string()],
         )?;
         tx.commit()?;
+        if person {
+            crate::annotations::upgrade_stores(&self.db, Some(&self.root_key))?;
+            crate::annotations::follow_files(&self.db, &self.root, &self.root_key, &before)?;
+        }
         Ok(count)
     }
 
@@ -869,7 +881,7 @@ impl Inventory {
     ) -> Result<()> {
         let mut statement = self.db.prepare(
             "SELECT f.id, f.path, f.metadata, a.data, EXISTS(SELECT 1 FROM detected_sensitive d
-                 WHERE d.root=f.root AND d.native_path=f.native_path) FROM files f
+                 WHERE d.root=f.root AND d.native_path=f.native_path), a.path FROM files f
              LEFT JOIN file_annotations a ON a.identity=json_extract(f.metadata,'$.platform.identity')
              WHERE f.root = ?1 AND f.id > ?2 ORDER BY f.id LIMIT ?3",
         )?;
@@ -896,8 +908,16 @@ impl Inventory {
                 fields.remove("format");
             }
             let sensitive = metadata["sensitive"] == true;
+            // Only the file's own record: under its identity at its path
+            // (AUG-007).
+            let own = row.get::<_, Option<String>>(5)?.is_some_and(|stored| {
+                crate::annotations::same_path(
+                    &stored,
+                    &crate::annotations::path_text(&self.root.join(&path)),
+                )
+            });
             let annotation = match row.get::<_, Option<String>>(3)? {
-                Some(data) if !private && !sensitive => Some(serde_json::from_str(&data)?),
+                Some(data) if own && !private && !sensitive => Some(serde_json::from_str(&data)?),
                 _ => None,
             };
             let record = Record {
@@ -1012,6 +1032,12 @@ impl Inventory {
 
     /// A summary of this inventory: what an agent should check first.
     pub fn status(&self) -> Result<Value> {
+        self.status_for(false)
+    }
+
+    /// `status`; for the person at a terminal, with how many records of
+    /// their fields wait for them to say which file is theirs (AUG-007).
+    pub fn status_for(&self, person: bool) -> Result<Value> {
         let mut privacy = Privacy::default();
         let mut counts = std::collections::BTreeMap::<&str, u64>::new();
         let mut private_folders = std::collections::BTreeSet::new();
@@ -1045,7 +1071,7 @@ impl Inventory {
             [&self.root_key],
             |row| row.get(0),
         )?;
-        Ok(json!({
+        let mut status = json!({
             "root": self.root,
             "root_private": policy::private_root(&self.root)?.is_some(),
             "private_folders": private_folders.len(),
@@ -1056,7 +1082,13 @@ impl Inventory {
             "jobs": self.jobs()?,
             "models": crate::models::list()?,
             "database": self.database,
-        }))
+        });
+        // Records of the person's fields waiting for the person to say which
+        // file is theirs (AUG-007); only the person is told.
+        if person && !self.agent {
+            status["annotations_waiting"] = json!(Store::Main(&self.db).waiting()?);
+        }
+        Ok(status)
     }
 
     /// Delete ledger events older than `keep_days`, keeping anything still

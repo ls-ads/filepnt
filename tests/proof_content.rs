@@ -1752,7 +1752,8 @@ fn the_persons_fields_follow_the_file_through_a_new_identity() {
         Replaced::MovedAcrossVolumes,
     ] {
         let fixture = Fixture::new();
-        fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+        // Content is matched only from CONTENT_MATCH_MIN bytes up.
+        fs::write(fixture.path("note.txt"), "a plain note. ".repeat(8)).unwrap();
         fs::create_dir(fixture.path("elsewhere")).unwrap();
         let (port, _) = fake_model();
         fixture.write_config(&format!(
@@ -2061,7 +2062,7 @@ fn the_person_confirms_the_pairs_asked_and_a_changed_index_replaces_nothing() {
 #[test]
 fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
     let fixture = Fixture::new();
-    for name in ["kept.txt", "gone.txt"] {
+    for name in ["kept.txt", "gone.txt", "edited.txt"] {
         fs::write(fixture.path(name), format!("the note {name}")).unwrap();
     }
     let (port, _) = fake_model();
@@ -2069,7 +2070,7 @@ fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
         "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
     ));
     fixture.run("index");
-    for name in ["kept.txt", "gone.txt"] {
+    for name in ["kept.txt", "gone.txt", "edited.txt"] {
         let id = id_of(&fixture, name).to_string();
         let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
         set_by_hand(
@@ -2084,11 +2085,16 @@ fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
         let db = rusqlite::Connection::open(&database).unwrap();
         db.execute_batch(
             "DROP INDEX file_annotations_path;
-             ALTER TABLE file_annotations DROP COLUMN path;",
+             ALTER TABLE file_annotations DROP COLUMN path;
+             DROP TABLE store_marks;
+             DROP TABLE file_annotation_waiting;",
         )
         .unwrap();
     }
     fs::remove_file(fixture.path("gone.txt")).unwrap();
+    // Edited since: its identity agrees and its content does not, so the
+    // upgrade does not take it for the record's file.
+    append(&fixture.path("edited.txt"), ", edited before the upgrade");
     // An agent cannot upgrade it; the person's index does.
     let refused = fixture.mcp_response(&[], "list_files", json!({}));
     assert_eq!(refused["result"]["isError"], true, "{refused}");
@@ -2104,7 +2110,7 @@ fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
-    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert_eq!(paths.len(), 3, "{paths:?}");
     for (data, path) in &paths {
         if data.contains("Mine, kept.txt.") {
             assert!(
@@ -2130,4 +2136,280 @@ fn the_upgrade_records_the_path_of_every_record_it_can_still_find() {
     let id = id_of(&fixture, "kept.txt").to_string();
     let plan = fixture.run_args(&["file", "summarize", &id, "--model", "fake", "--plan"]);
     assert_eq!(plan["replaces_hand_written"], json!(["summary"]), "{plan}");
+}
+
+/// The paths of the records holding `text`, as the shared store keeps them.
+fn kept_paths(fixture: &Fixture, text: &str) -> Vec<Option<String>> {
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    let mut statement = db
+        .prepare("SELECT path FROM file_annotations WHERE instr(data, ?1) > 0")
+        .unwrap();
+    statement
+        .query_map([text], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// An agent's result for the file at `name`, as `submit_task`.
+fn agent_submits(fixture: &Fixture, name: &str, task: &str, result: Value) -> Value {
+    let id = id_of(fixture, name);
+    let revision = fixture.run_args(&["file", "read", &id.to_string()])["revision"].clone();
+    fixture.mcp_response(
+        &["--allow-content"],
+        "submit_task",
+        json!({"file_id":id,"task":task,"revision":revision,"model":"m","result":result}),
+    )
+}
+
+fn agent_indexes(fixture: &Fixture) {
+    let indexed = fixture.mcp_response(&[], "index", json!({"recursive":true}));
+    assert!(indexed["result"]["isError"].is_null(), "{indexed}");
+}
+
+/// A fake model, and the folder allowed to agents granted content.
+fn with_fake_model(fixture: &Fixture) {
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
+}
+
+fn by_hand_at(fixture: &Fixture, name: &str, summary: &str) {
+    let id = id_of(fixture, name).to_string();
+    let revision = fixture.run_args(&["file", "read", &id])["revision"].clone();
+    set_by_hand(
+        fixture,
+        &id,
+        json!({"summary":summary,"model":"s","revision":revision}),
+    );
+}
+
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Renamed {
+    File,
+    Folder,
+    CaseOnly,
+}
+
+/// A rename, of the file or its folder or only its case, and then an edit:
+/// neither the path nor the content agree with the record any more, yet the
+/// file is the person's. No agent replaces their fields meanwhile, and the
+/// person's index moves the record to the file (AUG-007).
+#[test]
+fn a_renamed_and_edited_file_keeps_the_persons_fields() {
+    let mut cases = vec![Renamed::File, Renamed::Folder];
+    if cfg!(any(windows, target_os = "macos")) {
+        cases.push(Renamed::CaseOnly);
+    }
+    for how in cases {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path("d")).unwrap();
+        fs::write(fixture.path("d/note.txt"), "a note to rename").unwrap();
+        with_fake_model(&fixture);
+        fixture.run_args(&["index", "--recursive"]);
+        by_hand_at(&fixture, "d/note.txt", "Mine, renamed.");
+        let now = match how {
+            Renamed::File => {
+                fs::rename(fixture.path("d/note.txt"), fixture.path("d/renamed.txt")).unwrap();
+                "d/renamed.txt"
+            }
+            Renamed::Folder => {
+                fs::rename(fixture.path("d"), fixture.path("e")).unwrap();
+                "e/note.txt"
+            }
+            Renamed::CaseOnly => {
+                fs::rename(fixture.path("d/note.txt"), fixture.path("d/NOTE.txt")).unwrap();
+                "d/NOTE.txt"
+            }
+        };
+        append(&fixture.path(now), ", and edited");
+        // Before the person's index: an agent's scan sees the file, and its
+        // result does not replace the person's summary.
+        agent_indexes(&fixture);
+        let refused = agent_submits(&fixture, now, "summarize", json!({"summary":"An agent's."}));
+        assert_eq!(refused["result"]["isError"], true, "{how:?}: {refused}");
+        // The person's index moves the record with the file.
+        fixture.run_args(&["index", "--recursive"]);
+        let paths = kept_paths(&fixture, "Mine, renamed.");
+        assert_eq!(paths.len(), 1, "{how:?}: {paths:?}");
+        assert!(
+            paths[0]
+                .as_deref()
+                .is_some_and(|path| path.replace('\\', "/").ends_with(now)),
+            "{how:?}: {paths:?}"
+        );
+        let id = id_of(&fixture, now).to_string();
+        let plan = fixture.run_args(&["file", "summarize", &id, "--model", "fake", "--plan"]);
+        assert_eq!(
+            plan["replaces_hand_written"],
+            json!(["summary"]),
+            "{how:?}: {plan}"
+        );
+        let refused = agent_submits(&fixture, now, "summarize", json!({"summary":"An agent's."}));
+        assert_eq!(refused["result"]["isError"], true, "{how:?}: {refused}");
+    }
+}
+
+/// A file moved away and another put at its old path, or copied away and
+/// its old path given to another: neither the file at the old path nor an
+/// agent's write detaches the person's record. The person's index cannot
+/// tell which file it is, so it waits for the person, guarding both, until
+/// the person says (AUG-007).
+#[test]
+fn a_decoy_at_the_old_path_detaches_nothing_and_the_person_settles_it() {
+    for copied in [false, true] {
+        let fixture = Fixture::new();
+        let text = "the person's own note, long enough to be told apart by content. ";
+        fs::write(fixture.path("note.txt"), text).unwrap();
+        with_fake_model(&fixture);
+        fixture.run("index");
+        by_hand_at(&fixture, "note.txt", "Mine, the original.");
+        if copied {
+            fs::copy(fixture.path("note.txt"), fixture.path("moved.txt")).unwrap();
+            fs::remove_file(fixture.path("note.txt")).unwrap();
+        } else {
+            fs::rename(fixture.path("note.txt"), fixture.path("moved.txt")).unwrap();
+        }
+        fs::write(fixture.path("note.txt"), "a different file at the old path").unwrap();
+        agent_indexes(&fixture);
+        // The agent's tags on the decoy are its own; the person's summary is
+        // kept whichever file the agent names.
+        let tagged = agent_submits(&fixture, "note.txt", "tag", json!({"tags":["decoy"]}));
+        assert!(
+            tagged["result"]["isError"].is_null(),
+            "copied {copied}: {tagged}"
+        );
+        for name in ["note.txt", "moved.txt"] {
+            let refused = agent_submits(
+                &fixture,
+                name,
+                "summarize",
+                json!({"summary":"An agent's."}),
+            );
+            assert_eq!(
+                refused["result"]["isError"], true,
+                "copied {copied}, {name}: {refused}"
+            );
+        }
+        assert_eq!(kept_paths(&fixture, "Mine, the original.").len(), 1);
+        // The person's index waits for the person: both files stay guarded.
+        fixture.run("index");
+        let status = fixture.run("status");
+        assert_eq!(
+            status["annotations_waiting"], 1,
+            "copied {copied}: {status}"
+        );
+        let agents = fixture.mcp("status", json!({}));
+        assert!(agents.get("annotations_waiting").is_none(), "{agents}");
+        for name in ["note.txt", "moved.txt"] {
+            let refused = agent_submits(
+                &fixture,
+                name,
+                "summarize",
+                json!({"summary":"An agent's."}),
+            );
+            assert_eq!(
+                refused["result"]["isError"], true,
+                "copied {copied}, {name}: {refused}"
+            );
+        }
+        // An agent cannot settle it; the person does.
+        let moved = id_of(&fixture, "moved.txt").to_string();
+        let script = fixture
+            .command()
+            .env_remove("FILEPNT_TEST_TERMINAL")
+            .args(["annotation", "settle", &moved])
+            .output()
+            .unwrap();
+        assert!(!script.status.success(), "{script:?}");
+        let settled = fixture.run_args(&["annotation", "settle", &moved]);
+        assert_eq!(settled["status"], "settled", "{settled}");
+        assert_eq!(fixture.run("status")["annotations_waiting"], 0);
+        let plan = fixture.run_args(&["file", "summarize", &moved, "--model", "fake", "--plan"]);
+        assert_eq!(plan["replaces_hand_written"], json!(["summary"]), "{plan}");
+        let refused = agent_submits(&fixture, "moved.txt", "summarize", json!({"summary":"No."}));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let saved = agent_submits(
+            &fixture,
+            "note.txt",
+            "summarize",
+            json!({"summary":"Decoy."}),
+        );
+        assert!(
+            saved["result"]["isError"].is_null(),
+            "copied {copied}: {saved}"
+        );
+        assert_eq!(kept_paths(&fixture, "Mine, the original.").len(), 1);
+    }
+}
+
+/// Empty and tiny files share their content too often to be told apart by
+/// it: a record of one never guards or follows another (AUG-007).
+#[test]
+fn empty_and_tiny_files_are_never_matched_by_content() {
+    for text in ["", "tiny"] {
+        let fixture = Fixture::new();
+        fs::write(fixture.path("first.txt"), text).unwrap();
+        with_fake_model(&fixture);
+        fixture.run("index");
+        by_hand_at(&fixture, "first.txt", "Mine, small.");
+        fs::remove_file(fixture.path("first.txt")).unwrap();
+        fs::create_dir(fixture.path("other")).unwrap();
+        fs::write(fixture.path("other/second.txt"), text).unwrap();
+        agent_indexes(&fixture);
+        let saved = agent_submits(
+            &fixture,
+            "other/second.txt",
+            "summarize",
+            json!({"summary":"An agent's."}),
+        );
+        assert!(saved["result"]["isError"].is_null(), "{text:?}: {saved}");
+        fixture.run_args(&["index", "--recursive"]);
+        let id = id_of(&fixture, "other/second.txt").to_string();
+        let plan = fixture.run_args(&["file", "summarize", &id, "--model", "fake", "--plan"]);
+        assert!(
+            plan["replaces_hand_written"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{text:?}: {plan}"
+        );
+    }
+}
+
+/// An upgrade cut short leaves its store unmarked: the column alone does
+/// not make an agent's server serve it, and the person's next command
+/// finishes it (AUG-007, MCP-002).
+#[test]
+fn an_unfinished_upgrade_keeps_agents_refused_until_the_person_finishes_it() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("note.txt"), "a note").unwrap();
+    fixture.run("index");
+    by_hand_at(&fixture, "note.txt", "Mine, upgraded.");
+    {
+        let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+        db.execute_batch("UPDATE file_annotations SET path=NULL; DELETE FROM store_marks;")
+            .unwrap();
+    }
+    let refused = fixture.mcp_response(&[], "list_files", json!({}));
+    assert_eq!(
+        refused["result"]["content"][0]["text"],
+        "filepnt cannot serve this folder yet; run `filepnt index` first",
+        "{refused}"
+    );
+    fixture.run("status");
+    assert!(kept_paths(&fixture, "Mine, upgraded.")[0].is_some());
+    let served = fixture.mcp_response(&[], "list_files", json!({}));
+    assert!(served["result"]["isError"].is_null(), "{served}");
 }

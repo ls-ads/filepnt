@@ -478,6 +478,15 @@ impl Inventory {
                 self.root_key
             ],
         )?;
+        // The file's record goes with it, in the same transaction (AUG-007).
+        let (_, metadata) = self.indexed_path(item.file_id)?;
+        if let Ok(identity) = crate::annotations::identity(&metadata) {
+            let store = crate::annotations::Store::Main(&tx);
+            let source = self.root.join(&item.source);
+            if store.own(&identity, &source, &self.root)?.is_some() {
+                store.follow(&identity, &identity, &self.root.join(&item.target))?;
+            }
+        }
         tx.execute("UPDATE moves SET status='moved' WHERE id=?1", [item.id])?;
         tx.execute(
             "INSERT INTO events(root,actor,kind,path,native_path,before,after)

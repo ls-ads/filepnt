@@ -386,11 +386,14 @@ fn json_output_equals_the_mcp_result_for_every_read() {
             "{args:?} and {tool} differ"
         );
     }
-    // status: the agent's copy leaves out the database path (IFACE-016);
+    // status: the agent's copy leaves out the database path (IFACE-016) and
+    // how many records of the person's fields wait for them (AUG-007);
     // everything else is the same.
     let mut person = fixture.run("status");
     assert!(person["database"].is_string(), "{person}");
+    assert_eq!(person["annotations_waiting"], 0, "{person}");
     person.as_object_mut().unwrap().remove("database");
+    person.as_object_mut().unwrap().remove("annotations_waiting");
     assert_eq!(person, fixture.mcp("status", json!({})));
 }
 

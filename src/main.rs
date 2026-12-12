@@ -506,6 +506,15 @@ enum AnnotationAction {
         #[arg(long = "file", value_name = "PATH")]
         input: Option<PathBuf>,
     },
+    /// At a terminal, say which file a record of your fields that is waiting belongs to.
+    Settle {
+        #[command(flatten)]
+        target: Target,
+        file_id: i64,
+        /// This file is not the one: it stops being guarded by waiting records.
+        #[arg(long)]
+        release: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -572,7 +581,8 @@ impl Command {
                 action: FolderAction::Private { target } | FolderAction::Public { target },
             }
             | Command::Annotation {
-                action: AnnotationAction::Set { target, .. },
+                action:
+                    AnnotationAction::Set { target, .. } | AnnotationAction::Settle { target, .. },
             }
             | Command::Job {
                 action:
@@ -1340,7 +1350,7 @@ fn run() -> Result<()> {
             fields,
             ..
         } => inventory.files(after, limit, fields.as_deref())?,
-        Command::Status { .. } => inventory.status()?,
+        Command::Status { .. } => inventory.status_for(actor == "cli:terminal")?,
         Command::Search { filters, .. } => inventory.search(&filters)?,
         Command::Prune {
             keep_days,
@@ -1402,6 +1412,11 @@ fn run() -> Result<()> {
             &actor,
             expect_version,
         )?,
+        Command::Annotation {
+            action: AnnotationAction::Settle {
+                file_id, release, ..
+            },
+        } => inventory.settle(file_id, release, &actor)?,
         Command::Summarize { options, ask, .. } => tasks::run_asking(
             &mut inventory,
             file_target.context("select a task file")?,

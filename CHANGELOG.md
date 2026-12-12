@@ -4,10 +4,11 @@
 
 ### Upgrading
 
-- Run `filepnt index` once in each folder you already have before an MCP client uses it. This version adds tables to the inventory. `filepnt mcp` does not upgrade an inventory itself: until the person indexes, it starts and answers every call with "filepnt cannot serve this folder yet; run `filepnt index` first". The upgrade records, for each set of fields kept for a file, the path of the file still on disk with that identity. Fields whose file it cannot find stay, and attach again only to a file with the same content.
+- Run `filepnt index` once in each folder you already have before an MCP client uses it. This version adds tables to the inventory. `filepnt mcp` does not upgrade an inventory itself: until the person indexes, it starts and answers every call with "filepnt cannot serve this folder yet; run `filepnt index` first". The upgrade records, for each set of fields kept for a file, the path of the file still on disk with that identity and that content, all in one step per store. A store whose upgrade did not finish stays refused to agents, and the next command at a terminal finishes it. Fields whose file the upgrade cannot find stay. They attach again only to a file the person's index can tell is theirs.
 
 ### Changed
 
+- The person's fields stay with the file through a rename, a folder rename, a case-only rename and an edit. `filepnt index` at a terminal moves each record to its file. It does so when exactly one file can be it: by identity and creation time, by path, or by content (64 bytes or more, within the same folder). An organize move takes the record with it. When more than one file could hold your fields, every one of them is guarded and `status` shows `annotations_waiting`. Say which is yours with `filepnt annotation settle FILE_ID`, or `--release` for a file that is not. An agent's or script's write never deletes, moves or re-attaches a record holding your fields.
 - Over MCP, a folder never indexed, an inventory an earlier filepnt made, and per-user folders with an earlier name all answer one sentence: "filepnt cannot serve this folder yet; run `filepnt index` first".
 - The viewer's Activity view shows the longest actor (`mcp:` and a 64-character client name) whole.
 - A model run replaces only the person's fields it found before it sent anything: one the person writes while the model works is kept, and the run says so.

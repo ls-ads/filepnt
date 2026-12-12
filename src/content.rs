@@ -605,10 +605,10 @@ impl Inventory {
         let mut annotation = Value::Null;
         if !private && let Ok(identity) = annotations::identity(&metadata) {
             let store = annotations::Store::Main(&self.db);
-            if let Some((stored, data)) = store.get(&identity)?
-                && stored == revision
+            if let Some(kept) = store.own(&identity, &self.root.join(path), &self.root)?
+                && kept.revision == revision
             {
-                annotation = annotations::public_view(&data, &store.vocabulary()?);
+                annotation = annotations::public_view(&kept.data, &store.vocabulary()?);
             }
         }
         Ok(
@@ -676,6 +676,56 @@ impl Inventory {
         Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}))
     }
 
+    /// The person, at a terminal, says whose a waiting record is: without
+    /// `release`, the one record of the person's fields that could be this
+    /// file's becomes its own; with it, this file is no longer one of the
+    /// files any waiting record could be (AUG-007).
+    pub fn settle(&self, file: i64, release: bool, actor: &str) -> Result<Value> {
+        ensure!(
+            actor == "cli:terminal",
+            "only the person, at a terminal, says which file a waiting record belongs to"
+        );
+        let _lock = self.writer_lock()?;
+        let (path, metadata) = self.indexed_path(file)?;
+        let path = Path::new(&path);
+        let mut privacy = annotations::Privacy::default();
+        let store = self.store_for(&mut privacy, path)?;
+        let identity = annotations::identity(&metadata)?;
+        let absolute = self.root.join(path);
+        let text = annotations::path_text(&absolute);
+        let naming = "(identity=?1 OR path=?2 OR lower(path)=lower(?2))";
+        if release {
+            let released = store.execute(
+                &format!("DELETE FROM file_annotation_waiting WHERE {naming}"),
+                params![identity, text],
+            )?;
+            return Ok(json!({"status":"released","file_id":file,"records":released}));
+        }
+        let revision = fs_scope::revision(&self.root, path)?;
+        let (found, _) = self.kept_for(&store, &identity, path, &revision)?;
+        if found.own.as_ref().is_some_and(annotations::Kept::persons) {
+            bail!(
+                "this file already holds fields the person wrote; to keep it as it is, run `filepnt annotation settle {file} --release`"
+            );
+        }
+        let theirs: Vec<&annotations::Kept> =
+            found.others.iter().filter(|kept| kept.persons()).collect();
+        let kept = match theirs.as_slice() {
+            [] => bail!("no record of the person's fields could be this file's"),
+            [kept] => *kept,
+            _ => bail!(
+                "{} records of the person's fields could be this file's; release this file from them with `filepnt annotation settle {file} --release`, or settle the other files first",
+                theirs.len()
+            ),
+        };
+        store.follow(&kept.identity, &identity, &absolute)?;
+        self.db.execute(
+            "INSERT INTO events(root,actor,kind,path) VALUES (?1,?2,'annotation_settled',?3)",
+            params![self.root_key, actor, path.to_string_lossy()],
+        )?;
+        Ok(json!({"status":"settled","file_id":file}))
+    }
+
     pub fn annotate_file(
         &self,
         file: i64,
@@ -698,10 +748,14 @@ impl Inventory {
     /// Merge an update into the file's annotation for this exact revision.
     /// Which of these fields the person wrote by hand for the file's current
     /// revision: what a profile run over them would replace.
+    /// For a guarded actor (`guarded`), the person's fields of every record
+    /// that could be the file's count; for the person, those of the record
+    /// their write would replace (AUG-007).
     pub(crate) fn hand_written(
         &self,
         file: i64,
         fields: &[&'static str],
+        guarded: bool,
     ) -> Result<Vec<&'static str>> {
         let (path, metadata) = self.indexed_path(file)?;
         let path = Path::new(&path);
@@ -717,24 +771,62 @@ impl Inventory {
         let store = self.store_for(&mut privacy, path)?;
         let identity = annotations::identity(&metadata)?;
         let revision = fs_scope::revision(&self.root, path)?;
-        Ok(
-            match store.find(&identity, &self.root.join(path), &revision)? {
-                Some((_, stored, data)) => {
-                    // For a later revision, what carries forward (AUG-007).
-                    let data = if stored == revision {
-                        data
-                    } else {
-                        annotations::carry_forward(&data)
-                    };
-                    fields
-                        .iter()
-                        .copied()
-                        .filter(|field| annotations::by_person(&data, field))
-                        .collect()
-                }
-                None => Vec::new(),
-            },
-        )
+        let (found, adoptable) = self.kept_for(&store, &identity, path, &revision)?;
+        Ok(if guarded {
+            found.held(&revision, fields)
+        } else {
+            found
+                .own
+                .as_ref()
+                .or(adoptable.as_ref())
+                .map(|kept| kept.held(&revision, fields))
+                .unwrap_or_default()
+        })
+    }
+
+    /// What `store` keeps that concerns the file at `path` (relative) with
+    /// `identity` and `revision`, and the one other record the person's own
+    /// write may take over: when the file has no record of its own and
+    /// exactly one other could be its, not waiting for the person, whose
+    /// file is gone from its path and whose identity no other file of the
+    /// inventory has (AUG-007).
+    pub(crate) fn kept_for(
+        &self,
+        store: &annotations::Store,
+        identity: &str,
+        path: &Path,
+        revision: &str,
+    ) -> Result<(annotations::Found, Option<annotations::Kept>)> {
+        let absolute = self.root.join(path);
+        let found = store.lookup(
+            identity,
+            &absolute,
+            Some(annotations::content_hash(revision)),
+            &self.root,
+        )?;
+        let adoptable = match (&found.own, found.others.as_slice()) {
+            (None, [other]) => {
+                let waiting: bool = annotations::has_table(store, "file_annotation_waiting")?
+                    && store.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM file_annotation_waiting WHERE record=?1)",
+                        [&other.identity],
+                        |row| row.get(0),
+                    )?;
+                let elsewhere: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE root=?1
+                        AND json_extract(metadata,'$.platform.identity')=?2 AND path<>?3)",
+                    params![self.root_key, other.identity, path.to_string_lossy()],
+                    |row| row.get(0),
+                )?;
+                let gone = other.path.as_deref().is_none_or(|old| {
+                    annotations::same_path(old, &annotations::path_text(&absolute))
+                        || !Path::new(old).exists()
+                });
+                (!waiting && !elsewhere && gone).then(|| other.clone())
+            }
+            _ => None,
+        };
+        Ok((found, adoptable))
     }
 
     /// Record that `actor`'s result was not saved over the person's `held`
@@ -813,13 +905,23 @@ impl Inventory {
             bail!("annotation revision is stale or invalid");
         }
         let absolute = self.root.join(path);
-        let found = store.find(&identity, &absolute, &revision)?;
-        let earlier_identity = found.as_ref().map(|(earlier, _, _)| earlier.clone());
-        let mut data = match found {
-            Some((_, stored, data)) if stored == revision => data,
+        let person = annotations::is_person(actor);
+        let (found, adoptable) = self.kept_for(&store, &identity, path, &revision)?;
+        // A guarded actor writes only the file's own record and takes over
+        // none; the person's write may take over the one record that can
+        // only be this file's (AUG-007).
+        let base = found
+            .own
+            .clone()
+            .or(if person { adoptable.clone() } else { None });
+        let adopted = adoptable
+            .filter(|_| person && found.own.is_none())
+            .map(|kept| kept.identity);
+        let mut data = match &base {
+            Some(kept) if kept.revision == revision => kept.data.clone(),
             // A new revision starts again, but what the person wrote for the
             // earlier one carries forward as theirs (AUG-007).
-            Some((_, _, earlier)) => annotations::carry_forward(&earlier),
+            Some(kept) => annotations::carry_forward(&kept.data),
             None => json!({}),
         };
         // Each change to a revision's annotation counts one version; a new
@@ -849,17 +951,15 @@ impl Inventory {
             .copied()
             .filter(|field| annotations::by_person(&data, field))
             .collect();
-        if !annotations::is_person(actor) {
-            let touched = [
-                ("summary", update.summary.is_some()),
-                ("tags", update.tags.is_some()),
-                ("sexual_content", update.sexual_content.is_some()),
-                ("private_info", update.private_info.is_some()),
-            ];
-            let held: Vec<&str> = touched
+        if !person {
+            // Any record that could be this file's guards the person's
+            // fields it holds, until the person says which file it is.
+            let all: Vec<&'static str> = annotations::FIELDS.to_vec();
+            let guarded = found.held(&revision, &all);
+            let held: Vec<&str> = touched_fields
                 .iter()
-                .filter(|(field, set)| *set && annotations::by_person(&data, field))
-                .map(|(field, _)| *field)
+                .copied()
+                .filter(|field| guarded.contains(field))
                 .collect();
             if !held.is_empty() {
                 return Err(self.keep(path, actor, &held)?);
@@ -907,17 +1007,14 @@ impl Inventory {
         fields.insert("actor".into(), json!(actor));
         fields.insert("version".into(), json!(version + 1));
         let file_metadata = fs_scope::open(&self.root, path)?.into_std().metadata()?;
+        // The creation time tells the file from a later one that reuses its
+        // identity (AUG-007).
         fields.insert(
             "observed".into(),
-            json!({"bytes":file_metadata.len(),"modified_ns":crate::inventory::timestamp(file_metadata.modified())}),
+            json!({"bytes":file_metadata.len(),"modified_ns":crate::inventory::timestamp(file_metadata.modified()),
+                "created_ns":crate::inventory::timestamp(file_metadata.created())}),
         );
-        store.put_at(
-            &identity,
-            &absolute,
-            &revision,
-            &data,
-            earlier_identity.as_deref(),
-        )?;
+        store.put_at(&identity, &absolute, &revision, &data, adopted.as_deref())?;
         self.db.execute(
             "INSERT INTO events(root,actor,kind,path) VALUES (?1,?2,'annotated',?3)",
             params![self.root_key, actor, path.to_string_lossy()],

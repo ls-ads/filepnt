@@ -384,7 +384,7 @@ fn process(
     // an agent's or a script's run sends the model no file whose fields for
     // these tasks the person wrote (AUG-006).
     let fields: Vec<&'static str> = tasks.fields().collect();
-    let held = inventory.hand_written(file, &fields)?;
+    let held = inventory.hand_written(file, &fields, !crate::annotations::is_person(actor))?;
     if !held.is_empty() && !crate::annotations::is_person(actor) {
         return Err(inventory.keep(Path::new(&path), actor, &held)?);
     }
@@ -568,7 +568,7 @@ fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>
         if !eligible(inventory, &mut privacy, batch, false, &path, &metadata)? {
             continue;
         }
-        let fields = inventory.hand_written(file, &wanted)?;
+        let fields = inventory.hand_written(file, &wanted, false)?;
         items.push(json!({"file_id":file,"path":path,"replaces_hand_written":fields}));
     }
     Ok((items, next_after))
@@ -618,9 +618,11 @@ fn eligible(
         let done = match annotations::identity(metadata) {
             // The caller cannot see private annotations, so it is told the file is private.
             _ if caller && store.is_private() => false,
-            Ok(identity) => store.get(&identity)?.is_some_and(|(_, data)| {
-                annotations::is_current(&data, metadata) && batch.tasks.done(&data)
-            }),
+            Ok(identity) => store
+                .own(&identity, &inventory.root.join(path), &inventory.root)?
+                .is_some_and(|kept| {
+                    annotations::is_current(&kept.data, metadata) && batch.tasks.done(&kept.data)
+                }),
             Err(_) => true,
         };
         if done {
@@ -667,7 +669,7 @@ pub(crate) fn run_asking(
         refresh(inventory, &options, actor)?;
     }
     let file = target.resolve(inventory)?;
-    let replaced = inventory.hand_written(file, &fields(&tasks))?;
+    let replaced = inventory.hand_written(file, &fields(&tasks), false)?;
     if ask.plan {
         return Ok(
             json!({"status":"planned","file_id":file,"task":tasks.name(),
@@ -732,7 +734,7 @@ fn run_within(
         }
         if let Some(confirmed) = confirmed
             && inventory
-                .hand_written(file, &fields(&batch.tasks))?
+                .hand_written(file, &fields(&batch.tasks), false)?
                 .iter()
                 .any(|field| !confirmed.contains(&(file, (*field).to_owned())))
         {

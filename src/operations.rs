@@ -47,6 +47,10 @@ pub(crate) const PERSON_ONLY: &[(&str, &str)] = &[
     ("config check", "machine setup is withheld from MCP"),
     ("config edit", "machine setup is withheld from MCP"),
     ("view", "the viewer is withheld from MCP"),
+    (
+        "annotation settle",
+        "which file a waiting record of the person's fields belongs to is the person's to say, at a terminal",
+    ),
     ("folder private", "privacy markers are set by the person"),
     (
         "folder public",

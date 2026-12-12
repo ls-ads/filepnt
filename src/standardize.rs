@@ -88,15 +88,17 @@ impl Snapshot {
                 continue;
             }
             let stored = match &private_root {
-                None => Store::Main(&inventory.db).get(&identity)?,
+                None => Store::Main(&inventory.db).own(&identity, &absolute, inventory.root())?,
                 Some(root) => {
                     if !stores.contains_key(root) {
                         stores.insert(root.clone(), annotations::private_store(root)?);
                     }
-                    Store::Main(&stores[root]).get(&identity)?
+                    Store::Main(&stores[root]).own(&identity, &absolute, inventory.root())?
                 }
             };
-            let Some((_, data)) = stored else { continue };
+            let Some(annotations::Kept { data, .. }) = stored else {
+                continue;
+            };
             if !annotations::is_current(&data, &metadata) {
                 continue;
             }
