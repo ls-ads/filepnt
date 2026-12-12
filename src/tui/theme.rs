@@ -285,7 +285,7 @@ impl Theme {
 pub fn load() -> (Theme, Option<String>) {
     let var = |name: &str| std::env::var(name).ok();
     let depth = detect_depth(&var);
-    let Some(path) = folders::config_dir().ok().map(|dir| dir.join("colors.ini")) else {
+    let Some(path) = colors_path() else {
         return (Theme::catppuccin_mocha().for_depth(depth), None);
     };
     let (theme, problem) = match read_colors(&path) {
@@ -293,6 +293,12 @@ pub fn load() -> (Theme, Option<String>) {
         Err(problem) => (Theme::catppuccin_mocha(), Some(problem)),
     };
     (theme.for_depth(depth), problem)
+}
+
+/// Where the viewer reads its colours: `colors.ini` in the per-user config
+/// folder (convention 11).
+fn colors_path() -> Option<std::path::PathBuf> {
+    folders::config_dir().ok().map(|dir| dir.join("colors.ini"))
 }
 
 /// The theme the file at `path` sets; the default when there is no file.
@@ -551,5 +557,12 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::REVERSED)
         );
+    }
+
+    #[test]
+    fn colors_ini_is_read_from_the_config_folder() {
+        let path = colors_path().expect("a config folder");
+        assert_eq!(path.file_name().unwrap(), "colors.ini");
+        assert_eq!(path.parent(), folders::config_dir().ok().as_deref());
     }
 }

@@ -254,6 +254,17 @@ impl App {
     }
 }
 
+/// The Activity view's actor column: the longest actor, 5 to 24 wide.
+fn actor_width(rows: &[Value]) -> u16 {
+    let longest = rows
+        .iter()
+        .filter_map(|row| row["actor"].as_str())
+        .map(|actor| actor.chars().count())
+        .max()
+        .unwrap_or(0);
+    u16::try_from(longest.clamp(5, 24)).unwrap_or(24)
+}
+
 /// Columns of a view and the text of a row in them.
 fn columns(view: usize) -> &'static [&'static str] {
     match view {
@@ -418,7 +429,9 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         ],
         _ => vec![
             Constraint::Length(19),
-            Constraint::Length(10),
+            // As wide as the longest actor shown, so `cli:terminal` and an
+            // agent's `mcp:` name read whole, within reason.
+            Constraint::Length(actor_width(&app.rows)),
             Constraint::Length(18),
             Constraint::Fill(1),
         ],
@@ -702,5 +715,113 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains(" keys "), "{screen}");
+    }
+
+    /// A fresh inventory in a temporary folder with one file, scanned once
+    /// from the command line and once by an agent.
+    fn sample_inventory() -> (std::path::PathBuf, Inventory) {
+        let dir = std::env::temp_dir().join(format!(
+            "filepnt-tui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        std::fs::write(dir.join("root").join("a.txt"), "a").unwrap();
+        let mut inventory =
+            Inventory::open(&dir.join("inventory.sqlite3"), &dir.join("root")).unwrap();
+        inventory.scan_with_scope("cli:terminal", false).unwrap();
+        std::fs::write(dir.join("root").join("b.txt"), "b").unwrap();
+        inventory.scan_with_scope("mcp:agent", false).unwrap();
+        (dir, inventory)
+    }
+
+    fn screen(app: &mut App) -> String {
+        let theme = Theme::catppuccin_mocha();
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, app, &theme)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn the_viewer_shows_cli_and_mcp_runs_from_the_inventory() {
+        let (dir, inventory) = sample_inventory();
+        let mut app = App::new("sample".into(), None);
+        app.read(&inventory).unwrap();
+        let actors: Vec<&str> = app
+            .rows
+            .iter()
+            .filter_map(|row| row["actor"].as_str())
+            .collect();
+        assert!(actors.contains(&"cli:terminal"), "{actors:?}");
+        assert!(actors.contains(&"mcp:agent"), "{actors:?}");
+        let shown = screen(&mut app);
+        for expected in ["cli:terminal", "mcp:agent", "added", "a.txt", "b.txt"] {
+            assert!(shown.contains(expected), "{expected} missing from {shown}");
+        }
+        // The detail pane names the selected event's run.
+        assert!(detail(0, &app.rows[0]).starts_with("run "));
+        drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tab_moves_focus_and_j_k_scroll_the_focused_pane() {
+        let (dir, inventory) = sample_inventory();
+        let mut app = App::new("sample".into(), None);
+        app.read(&inventory).unwrap();
+        assert!(app.rows.len() > 2);
+        app.act(Action::Down(1), &inventory).unwrap();
+        assert_eq!((app.selected(), app.detail_scroll), (1, 0));
+        app.act(Action::Focus, &inventory).unwrap();
+        assert!(app.detail_focus);
+        app.act(Action::Down(3), &inventory).unwrap();
+        app.act(Action::Up(1), &inventory).unwrap();
+        // The list keeps its row; the detail pane scrolled.
+        assert_eq!((app.selected(), app.detail_scroll), (1, 2));
+        app.act(Action::Focus, &inventory).unwrap();
+        assert!(!app.detail_focus);
+        app.act(Action::Down(1), &inventory).unwrap();
+        assert_eq!(app.selected(), 2);
+        drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_viewer_writes_nothing() {
+        let (dir, inventory) = sample_inventory();
+        let before = inventory.db.total_changes();
+        let mut app = App::new("sample".into(), None);
+        app.read(&inventory).unwrap();
+        for action in [
+            Action::View(Some(2)),
+            Action::Bottom,
+            Action::Focus,
+            Action::Down(2),
+            Action::Focus,
+            Action::View(Some(3)),
+            Action::PreviousView,
+            Action::Refresh,
+            Action::HalfDown,
+            Action::HalfUp,
+            Action::Top(None),
+            Action::Find,
+            Action::Help,
+        ] {
+            app.mode = Mode::Normal;
+            assert!(!app.act(action, &inventory).unwrap());
+            let _ = screen(&mut app);
+        }
+        assert_eq!(inventory.db.total_changes(), before);
+        drop(inventory);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
