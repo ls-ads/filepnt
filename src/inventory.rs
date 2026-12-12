@@ -9,7 +9,14 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use crate::policy;
+use std::collections::HashMap;
+
+use rusqlite::OptionalExtension;
+
+use crate::{
+    annotations::{Privacy, Store, is_current, public_view},
+    policy,
+};
 
 pub struct Inventory {
     pub(crate) db: Connection,
@@ -32,6 +39,55 @@ pub(crate) fn path_key(path: &Path) -> Vec<u8> {
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect()
+}
+
+#[cfg(unix)]
+pub(crate) fn key_path(key: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(key))
+}
+
+#[cfg(windows)]
+pub(crate) fn key_path(key: &[u8]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let wide: Vec<u16> = key
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    PathBuf::from(std::ffi::OsString::from_wide(&wide))
+}
+
+/// `YYYY-MM-DD` (UTC) for seconds since the Unix epoch, using Howard
+/// Hinnant's days-to-civil algorithm.
+fn civil_date(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_dates_match_known_days() {
+        assert_eq!(super::civil_date(0), "1970-01-01");
+        assert_eq!(super::civil_date(951_782_400), "2000-02-29");
+        assert_eq!(super::civil_date(1_797_009_921), "2026-12-11");
+        assert_eq!(super::civil_date(-86_400), "1969-12-31");
+    }
 }
 
 pub(crate) fn timestamp(time: std::io::Result<SystemTime>) -> Option<String> {
@@ -89,6 +145,9 @@ fn platform_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
 impl Inventory {
     pub fn open(database: &Path, root: &Path) -> Result<Self> {
         let root = root.canonicalize().context("resolve inventory root")?;
+        if policy::private_storage(&root) {
+            bail!("private result storage cannot be inventoried");
+        }
         if !root.is_dir() {
             bail!("inventory root must be a directory");
         }
@@ -100,6 +159,9 @@ impl Inventory {
             .filter(|path| !path.as_os_str().is_empty());
         let parent = parent.unwrap_or(Path::new(".")).canonicalize()?;
         let database = parent.join(name);
+        if policy::private_storage(&database) {
+            bail!("private result storage cannot be used as an inventory database");
+        }
         if database.starts_with(&root) {
             bail!("database must be outside the inventory root");
         }
@@ -115,6 +177,8 @@ impl Inventory {
         let db = Connection::open(&database)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(crate::annotations::STORE_SCHEMA)?;
+        crate::annotations::migrate(&db)?;
         let root_key = path_key(&root);
         Ok(Self {
             db,
@@ -129,38 +193,62 @@ impl Inventory {
         &self.root
     }
 
-    pub fn scan(&mut self, actor: &str) -> Result<Value> {
+    pub(crate) fn scan_with_scope(&mut self, actor: &str, recursive: bool) -> Result<Value> {
         let _lock = self.writer_lock()?;
         self.reconcile()?;
-        self.scan_locked(actor)
+        self.scan_locked_with_scope(actor, recursive)
     }
 
+    /// Take the writer lock, waiting up to ten seconds for another writer.
     pub(crate) fn writer_lock(&self) -> Result<fs::File> {
+        self.writer_lock_within(Duration::from_secs(10))
+    }
+
+    pub(crate) fn writer_lock_within(&self, wait: Duration) -> Result<fs::File> {
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.database.with_added_extension("lock"))?;
-        lock.try_lock().context("another Filepnt write is active")?;
-        Ok(lock)
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    bail!("another Filepnt write is still active; try again shortly")
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 
     pub(crate) fn scan_locked(&mut self, actor: &str) -> Result<Value> {
+        self.scan_locked_with_scope(actor, true)
+    }
+
+    fn scan_locked_with_scope(&mut self, actor: &str, recursive: bool) -> Result<Value> {
         self.db.execute(
             "INSERT INTO events (root, actor, kind) VALUES (?1, ?2, 'scan_started')",
             params![self.root_key, actor],
         )?;
         let run = self.db.last_insert_rowid();
-        self.complete_scan(run, actor)
+        self.complete_scan(run, actor, recursive)
     }
 
-    pub fn start_index(&self) -> Result<Value> {
+    pub fn start_index(&self, actor: &str, recursive: bool) -> Result<Value> {
         let _lock = self.writer_lock()?;
         self.reconcile()?;
         self.db.execute(
-            "INSERT INTO events(root,actor,kind) VALUES (?1,'mcp','scan_queued')",
-            [&self.root_key],
+            "INSERT INTO events(root,actor,kind,after) VALUES (?1,?2,'scan_queued',?3)",
+            params![
+                self.root_key,
+                actor,
+                json!({"recursive":recursive}).to_string()
+            ],
         )?;
         let run = self.db.last_insert_rowid();
         let worker = std::process::Command::new(std::env::current_exe()?)
@@ -193,23 +281,23 @@ impl Inventory {
     }
 
     pub fn run_index(&mut self, run: i64) -> Result<Value> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let _lock = loop {
-            match self.writer_lock() {
-                Ok(lock) => break lock,
-                Err(_)
-                    if std::time::Instant::now() < deadline
-                        && self.run_status(run)?["status"] == "queued" =>
-                {
-                    std::thread::sleep(Duration::from_millis(250))
-                }
-                Err(error) => {
-                    let _ = self.db.execute("UPDATE events SET kind='scan_failed',path='scan worker could not acquire writer lock'
-                        WHERE root=?1 AND id=?2 AND kind='scan_queued'",params![self.root_key,run]);
-                    return Err(error);
-                }
+        let _lock = match self.writer_lock_within(Duration::from_secs(30)) {
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = self.db.execute("UPDATE events SET kind='scan_failed',path='scan worker could not acquire writer lock'
+                    WHERE root=?1 AND id=?2 AND kind='scan_queued'",params![self.root_key,run]);
+                return Err(error);
             }
         };
+        let (actor, options): (String, Option<String>) = self.db.query_row(
+            "SELECT actor, after FROM events WHERE root=?1 AND id=?2",
+            params![self.root_key, run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let recursive = options
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|options| options["recursive"] == true);
         self.reconcile()?;
         if self.db.execute(
             "UPDATE events SET kind='scan_started' WHERE root=?1 AND id=?2 AND kind='scan_queued'",
@@ -218,7 +306,7 @@ impl Inventory {
         {
             bail!("scan is not queued for this root");
         }
-        self.complete_scan(run, "mcp")
+        self.complete_scan(run, &actor, recursive)
     }
 
     pub fn run_status(&self, run: i64) -> Result<Value> {
@@ -229,14 +317,15 @@ impl Inventory {
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         ).context("scan run is not in this root's ledger")?;
         Ok(
-            json!({"run_id":run,"status":kind.trim_start_matches("scan_"),
-            "detail":detail,"result":data.as_deref().map(serde_json::from_str::<Value>).transpose()?}),
+            json!({"run_id":run,"status":kind.trim_start_matches("scan_"),"detail":detail,
+            "result":data.as_deref().filter(|_| kind == "scan_completed")
+                .map(serde_json::from_str::<Value>).transpose()?}),
         )
     }
 
-    fn complete_scan(&mut self, run: i64, actor: &str) -> Result<Value> {
+    fn complete_scan(&mut self, run: i64, actor: &str, recursive: bool) -> Result<Value> {
         let started = std::time::Instant::now();
-        match self.snapshot(run, actor) {
+        match self.snapshot(run, actor, recursive) {
             Ok(count) => Ok(json!({"run_id": run, "files": count, "status": "completed",
                 "elapsed_ms":started.elapsed().as_millis()})),
             Err(error) => {
@@ -250,7 +339,7 @@ impl Inventory {
         }
     }
 
-    fn snapshot(&mut self, run: i64, actor: &str) -> Result<u64> {
+    fn snapshot(&mut self, run: i64, actor: &str, recursive: bool) -> Result<u64> {
         // Hold the writer reservation from walk through publication. Readers see
         // the previous completed inventory while this transaction is open.
         let tx = self
@@ -260,6 +349,7 @@ impl Inventory {
         let mut count = 0;
         {
             let inherited_rules = policy::inherited_rules(&self.root)?;
+            let mut privacy = crate::annotations::Privacy::default();
             let mut local_rules = Vec::new();
             let mut insert = tx
                 .prepare("INSERT INTO pending (native_path, path, metadata) VALUES (?1, ?2, ?3)")?;
@@ -270,10 +360,15 @@ impl Inventory {
             )?;
             let mut prior_sensitive = tx.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE root=?1
                 AND json_extract(metadata,'$.platform.identity')=?2 AND json_extract(metadata,'$.sensitive')=1)")?;
-            let mut entries = WalkDir::new(&self.root)
+            let walker = WalkDir::new(&self.root)
                 .follow_links(false)
-                .follow_root_links(false)
-                .into_iter();
+                .follow_root_links(false);
+            let mut entries = if recursive {
+                walker
+            } else {
+                walker.max_depth(1)
+            }
+            .into_iter();
             while let Some(entry) = entries.next() {
                 let entry = entry?;
                 let depth = entry.depth();
@@ -327,14 +422,13 @@ impl Inventory {
                     .as_deref()
                     .and_then(|value| value.parse::<i128>().ok())
                     .and_then(|nanos| i64::try_from(nanos.div_euclid(1_000_000_000)).ok())
-                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                    .map(|date| date.format("%Y-%m-%d").to_string());
+                    .map(civil_date);
                 let format = if sensitive.is_some()
                     || !matches!(crate::content::kind(relative), "image" | "audio")
+                    || privacy.file_root(path)?.is_some()
                 {
                     Value::Null
                 } else {
-                    use rusqlite::OptionalExtension;
                     let prior = previous
                         .query_row(params![self.root_key, key], |r| r.get::<_, String>(0))
                         .optional()?;
@@ -375,11 +469,13 @@ impl Inventory {
                 count += 1;
             }
         }
+        let separator = std::path::MAIN_SEPARATOR_STR;
         tx.execute_batch("DELETE FROM observed_moves;")?;
         tx.execute("INSERT INTO observed_moves
             WITH missing AS (
                 SELECT f.id, f.metadata, json_extract(f.metadata,'$.platform.identity') AS identity
                 FROM files f WHERE f.root=?1 AND json_extract(f.metadata,'$.platform.links')=1
+                AND (?2 OR instr(f.path, ?3) = 0)
                 AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.native_path=f.native_path)
             ), added AS (
                 SELECT p.native_path,p.path,p.metadata,json_extract(p.metadata,'$.platform.identity') AS identity
@@ -392,7 +488,7 @@ impl Inventory {
               AND json_extract(m.metadata,'$.modified_ns') = json_extract(a.metadata,'$.modified_ns')
               AND json_extract(m.metadata,'$.created_ns') = json_extract(a.metadata,'$.created_ns')
             GROUP BY m.identity HAVING count(*)=1",
-            [&self.root_key])?;
+            params![self.root_key, recursive, separator])?;
         tx.execute(
             "INSERT OR IGNORE INTO detected_sensitive
             SELECT ?1,m.native_path FROM observed_moves m JOIN files f ON f.id=m.file
@@ -426,13 +522,15 @@ impl Inventory {
         tx.execute(
             "INSERT INTO events (root, run, actor, kind, path, native_path, before)
              SELECT ?1, ?2, ?3, 'missing', path, native_path, metadata FROM files f WHERE root = ?1
+             AND (?4 OR instr(f.path, ?5) = 0)
              AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.native_path = f.native_path)",
-            params![self.root_key, run, actor],
+            params![self.root_key, run, actor, recursive, separator],
         )?;
         tx.execute(
             "DELETE FROM files AS f WHERE root = ?1
+             AND (?2 OR instr(f.path, ?3) = 0)
              AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.native_path = f.native_path)",
-            [&self.root_key],
+            params![self.root_key, recursive, separator],
         )?;
         tx.execute(
             "INSERT INTO files (root, native_path, path, metadata)
@@ -449,64 +547,448 @@ impl Inventory {
         Ok(count)
     }
 
-    pub fn files(&self, after: i64, limit: u32) -> Result<Value> {
+    /// Inventory rows with their annotation status, after `after`, in ID order.
+    fn records(
+        &self,
+        after: i64,
+        limit: Option<u32>,
+        privacy: &mut Privacy,
+        mut visit: impl FnMut(Record) -> Result<bool>,
+    ) -> Result<()> {
         let mut statement = self.db.prepare(
-            "SELECT f.id, f.path, f.metadata, a.data FROM files f LEFT JOIN annotations a ON a.file=f.id
+            "SELECT f.id, f.path, f.metadata, a.data FROM files f
+             LEFT JOIN file_annotations a ON a.identity=json_extract(f.metadata,'$.platform.identity')
              WHERE f.root = ?1 AND f.id > ?2 ORDER BY f.id LIMIT ?3",
         )?;
-        let mut rows = statement.query(params![self.root_key, after, limit.clamp(1, 100)])?;
-        let mut records = Vec::new();
+        let mut rows =
+            statement.query(params![self.root_key, after, limit.map_or(-1, i64::from)])?;
         while let Some(row) = rows.next()? {
-            let metadata = serde_json::from_str::<Value>(&row.get::<_, String>(2)?)?;
-            let stored: Option<String> = row.get(3)?;
-            let mut annotation = Value::Null;
-            if metadata["sensitive"] != true
-                && let Some(stored) = stored
-            {
-                let mut data: Value = serde_json::from_str(&stored)?;
-                let observed = data
-                    .as_object_mut()
-                    .and_then(|object| object.remove("observed"));
-                annotation = if observed.as_ref()
-                    == Some(
-                        &json!({"bytes":metadata["bytes"],"modified_ns":metadata["modified_ns"]}),
-                    ) {
-                    json!({"status":"current","data":data})
-                } else {
-                    json!({"status":"stale"})
-                };
+            let path: String = row.get(1)?;
+            let mut metadata = serde_json::from_str::<Value>(&row.get::<_, String>(2)?)?;
+            let private = privacy.file_root(&self.root.join(&path))?.is_some();
+            if private && let Some(metadata) = metadata.as_object_mut() {
+                metadata.remove("format");
             }
-            records.push(json!({
-                "id": row.get::<_, i64>(0)?,
-                "path": row.get::<_, String>(1)?,
-                "metadata": metadata,
-                "annotation":annotation,
-            }));
+            let sensitive = metadata["sensitive"] == true;
+            let annotation = match row.get::<_, Option<String>>(3)? {
+                Some(data) if !private && !sensitive => Some(serde_json::from_str(&data)?),
+                _ => None,
+            };
+            let record = Record {
+                id: row.get(0)?,
+                path,
+                metadata,
+                private,
+                sensitive,
+                annotation,
+            };
+            if !visit(record)? {
+                break;
+            }
         }
-        Ok(json!({"next_after": records.last().map(|record| &record["id"]), "files": records}))
+        Ok(())
     }
 
-    pub fn history(&self, limit: u32) -> Result<Value> {
-        let mut statement = self.db.prepare(
-            "SELECT id, COALESCE(run,id), actor, kind, path, happened, before, after
-             FROM events WHERE root = ?1 ORDER BY id DESC LIMIT ?2",
+    pub fn files(&self, after: i64, limit: u32, fields: Option<&[String]>) -> Result<Value> {
+        if let Some(fields) = fields
+            && let Some(unknown) = fields
+                .iter()
+                .find(|field| !FIELDS.contains(&field.as_str()))
+        {
+            bail!("unknown field {unknown}; choose from {}", FIELDS.join(", "));
+        }
+        let vocabulary = Store::Main(&self.db).vocabulary()?;
+        let mut privacy = Privacy::default();
+        let mut records = Vec::new();
+        crate::limits::check("limit", u64::from(limit), 1, crate::limits::LIST)?;
+        self.records(after, Some(limit + 1), &mut privacy, |record| {
+            records.push(match fields {
+                None => record.default_view(&vocabulary),
+                Some(fields) => record.select(fields, &vocabulary),
+            });
+            Ok(true)
+        })?;
+        // Read one extra row to know whether another page exists.
+        let more = records.len() > limit as usize;
+        records.truncate(limit as usize);
+        let next_after = more.then(|| records.last().map(|record| record["file_id"].clone()));
+        Ok(json!({"next_after": next_after.flatten(), "items": records}))
+    }
+
+    /// Find files by annotation, kind, date or text, returning compact rows.
+    pub fn search(&self, filters: &SearchFilters) -> Result<Value> {
+        let vocabulary = Store::Main(&self.db).vocabulary()?;
+        let mut privacy = Privacy::default();
+        crate::limits::check("limit", u64::from(filters.limit), 1, crate::limits::LIST)?;
+        let limit = filters.limit as usize;
+        let lower = |text: &str| text.to_lowercase();
+        let text = filters.text.as_deref().map(lower);
+        let tag = filters.tag.as_deref().map(lower);
+        let label = filters.label.as_deref().map(lower);
+        let mut matches = Vec::new();
+        let mut more = false;
+        self.records(filters.after, None, &mut privacy, |record| {
+            let view = record.compact(&vocabulary);
+            let strings = |key: &str| -> Vec<String> {
+                view[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(lower)
+                    .collect()
+            };
+            let date = record.metadata["modified_date"].as_str().unwrap_or("");
+            let keep = filters
+                .kind
+                .as_ref()
+                .is_none_or(|kind| record.metadata["kind"] == *kind)
+                && filters
+                    .status
+                    .as_ref()
+                    .is_none_or(|status| view["status"] == *status)
+                && filters
+                    .modified_after
+                    .as_ref()
+                    .is_none_or(|after| date >= after.as_str())
+                && filters
+                    .modified_before
+                    .as_ref()
+                    .is_none_or(|before| date <= before.as_str())
+                && tag.as_ref().is_none_or(|tag| strings("tags").contains(tag))
+                && label
+                    .as_ref()
+                    .is_none_or(|label| strings("standardized_tags").contains(label))
+                && text.as_ref().is_none_or(|text| {
+                    lower(&record.path).contains(text)
+                        || view["summary"]
+                            .as_str()
+                            .is_some_and(|summary| lower(summary).contains(text))
+                        || strings("tags")
+                            .iter()
+                            .chain(&strings("standardized_tags"))
+                            .any(|tag| tag.contains(text))
+                });
+            if keep {
+                if matches.len() == limit {
+                    more = true;
+                    return Ok(false);
+                }
+                matches.push(view);
+            }
+            Ok(true)
+        })?;
+        let next_after = more
+            .then(|| matches.last().map(|row: &Value| row["file_id"].clone()))
+            .flatten();
+        Ok(json!({"next_after":next_after,"items":matches}))
+    }
+
+    /// A summary of this inventory: what an agent should check first.
+    pub fn status(&self) -> Result<Value> {
+        let mut privacy = Privacy::default();
+        let mut counts = std::collections::BTreeMap::<&str, u64>::new();
+        let mut private_folders = std::collections::BTreeSet::new();
+        let mut files = 0;
+        self.records(0, None, &mut privacy, |record| {
+            files += 1;
+            *counts.entry(record.status()).or_default() += 1;
+            Ok(true)
+        })?;
+        let mut statement = self.db.prepare("SELECT path FROM files WHERE root=?1")?;
+        for path in statement.query_map([&self.root_key], |row| row.get::<_, String>(0))? {
+            if let Some(root) = privacy.file_root(&self.root.join(path?))? {
+                private_folders.insert(root);
+            }
+        }
+        let last_scan = self
+            .db
+            .query_row(
+                "SELECT run, strftime('%Y-%m-%dT%H:%M:%SZ', happened), after FROM events WHERE root=?1 AND kind='scan_completed'
+                ORDER BY id DESC LIMIT 1",
+                [&self.root_key],
+                |row| {
+                    Ok(json!({"run_id":row.get::<_, Option<i64>>(0)?,"time":row.get::<_, String>(1)?,
+                        "result":row.get::<_, Option<String>>(2)?
+                            .and_then(|text| serde_json::from_str::<Value>(&text).ok())}))
+                },
+            )
+            .optional()?;
+        let events: i64 = self.db.query_row(
+            "SELECT count(*) FROM events WHERE root=?1 AND kind != 'sensitive_detected'",
+            [&self.root_key],
+            |row| row.get(0),
         )?;
-        let mut rows = statement.query(params![self.root_key, limit.clamp(1, 100)])?;
+        Ok(json!({
+            "root": self.root,
+            "root_private": policy::private_root(&self.root)?.is_some(),
+            "private_folders": private_folders.len(),
+            "files": files,
+            "annotations": counts,
+            "last_scan": last_scan,
+            "events": events,
+            "jobs": self.jobs()?,
+            "models": crate::models::list()?,
+            "database": self.database,
+        }))
+    }
+
+    /// Delete ledger events older than `keep_days`, keeping anything still
+    /// referenced by a later scan, an active plan, or a scheduled job.
+    /// Problems a person should look at; an empty list means none found.
+    /// Findings name profiles and counts, never paths (convention 5.2).
+    pub fn check(&self) -> Result<Value> {
+        let mut findings = Vec::new();
+        let integrity: String = self
+            .db
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            findings.push(json!({"check":"database","message":format!("integrity check failed: {integrity}")}));
+        }
+        let ambiguous: i64 = self.db.query_row(
+            "SELECT count(*) FROM moves JOIN plans ON plans.id=moves.plan
+            WHERE plans.root=?1 AND moves.status IN ('ambiguous','intent')",
+            [&self.root_key],
+            |row| row.get(0),
+        )?;
+        if ambiguous > 0 {
+            findings.push(json!({"check":"moves","message":format!(
+                "{ambiguous} move(s) need reconciliation: verify source and destination, then `plan show` the affected plan")}));
+        }
+        // Setup details stay out of this result, which agents also read (IFACE-016).
+        let setup = crate::config::findings(None)?.len();
+        if setup > 0 {
+            findings.push(json!({"check":"config","message":format!(
+                "{setup} configuration problem(s); run filepnt config check in a terminal")}));
+        }
+        Ok(json!({"findings":findings}))
+    }
+
+    /// Changes when another connection commits to the database, so the
+    /// viewer can re-read without reading everything on a timer.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    pub fn prune(&self, keep_days: u32, vacuum: bool) -> Result<Value> {
+        crate::limits::check(
+            "keep_days",
+            u64::from(keep_days),
+            1,
+            crate::limits::KEEP_DAYS,
+        )?;
+        let _lock = self.writer_lock()?;
+        let boundary: Option<i64> = self.db.query_row(
+            "SELECT min(boundary) FROM (
+                SELECT min(id) AS boundary FROM events
+                    WHERE root=?1 AND happened >= datetime('now', printf('-%d days', ?2))
+                UNION ALL SELECT min(run) FROM events
+                    WHERE root=?1 AND happened >= datetime('now', printf('-%d days', ?2))
+                UNION ALL SELECT min(last_run) FROM jobs WHERE root=?1
+                UNION ALL SELECT min(scan) FROM plans WHERE root=?1 AND status <> 'applied'
+                UNION ALL SELECT max(id) + 1 FROM events WHERE root=?1
+            )",
+            params![self.root_key, keep_days],
+            |row| row.get(0),
+        )?;
+        let deleted = match boundary {
+            Some(boundary) => self.db.execute(
+                "DELETE FROM events WHERE root=?1 AND id < ?2",
+                params![self.root_key, boundary],
+            )?,
+            None => 0,
+        };
+        if vacuum {
+            self.db.execute_batch("VACUUM;")?;
+        }
+        Ok(json!({"deleted":deleted,"kept_days":keep_days,"vacuumed":vacuum}))
+    }
+
+    /// Events newest first; `before` is the last event_id of the previous
+    /// page, or 0 for the first.
+    pub fn history(&self, before: i64, limit: u32) -> Result<Value> {
+        let mut privacy = Privacy::default();
+        let mut statement = self.db.prepare(
+            "SELECT id, COALESCE(run,id), actor, kind, path, strftime('%Y-%m-%dT%H:%M:%SZ', happened), before, after
+             FROM events WHERE root = ?1 AND (?2 = 0 OR id < ?2)
+             AND kind != 'sensitive_detected' ORDER BY id DESC LIMIT ?3",
+        )?;
+        crate::limits::check("limit", u64::from(limit), 1, crate::limits::LIST)?;
+        let mut rows = statement.query(params![self.root_key, before, limit + 1])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
             let before: Option<String> = row.get(6)?;
             let after: Option<String> = row.get(7)?;
+            let path: Option<String> = row.get(4)?;
+            let private = match &path {
+                Some(path) => privacy.file_root(&self.root.join(path))?.is_some(),
+                None => false,
+            };
+            let metadata = |text: Option<String>| -> Result<Option<Value>> {
+                let mut value = text
+                    .as_deref()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()?;
+                if private && let Some(value) = value.as_mut().and_then(Value::as_object_mut) {
+                    value.remove("format");
+                }
+                Ok(value)
+            };
             events.push(json!({
-                "id": row.get::<_, i64>(0)?,
+                "event_id": row.get::<_, i64>(0)?,
                 "run_id": row.get::<_, i64>(1)?,
                 "actor": row.get::<_, String>(2)?,
                 "kind": row.get::<_, String>(3)?,
-                "path": row.get::<_, Option<String>>(4)?,
+                "path": path,
                 "time": row.get::<_, String>(5)?,
-                "before": before.as_deref().map(serde_json::from_str::<Value>).transpose()?,
-                "after": after.as_deref().map(serde_json::from_str::<Value>).transpose()?,
+                "before": metadata(before)?,
+                "after": metadata(after)?,
             }));
         }
-        Ok(Value::Array(events))
+        let more = events.len() > limit as usize;
+        events.truncate(limit as usize);
+        let next = events
+            .last()
+            .filter(|_| more)
+            .map(|event| event["event_id"].clone());
+        Ok(json!({"items":events,"next_after":next}))
     }
+}
+
+/// Fields `files --fields` can return besides `id`.
+const FIELDS: &[&str] = &[
+    "path",
+    "kind",
+    "bytes",
+    "modified_date",
+    "sensitive",
+    "metadata",
+    "annotation",
+    "annotation_status",
+    "summary",
+    "tags",
+    "standardized_tags",
+];
+
+pub(crate) struct Record {
+    id: i64,
+    path: String,
+    metadata: Value,
+    private: bool,
+    sensitive: bool,
+    annotation: Option<Value>,
+}
+
+impl Record {
+    fn status(&self) -> &'static str {
+        if self.private {
+            "private"
+        } else if self.sensitive {
+            "sensitive"
+        } else {
+            match &self.annotation {
+                None => "missing",
+                Some(data) if is_current(data, &self.metadata) => "current",
+                Some(_) => "stale",
+            }
+        }
+    }
+
+    fn current(&self, vocabulary: &HashMap<String, String>) -> Option<Value> {
+        (self.status() == "current")
+            .then(|| {
+                self.annotation
+                    .as_ref()
+                    .map(|data| public_view(data, vocabulary))
+            })
+            .flatten()
+    }
+
+    fn default_view(&self, vocabulary: &HashMap<String, String>) -> Value {
+        let annotation = match self.status() {
+            "current" => json!({"status":"current","data":self.current(vocabulary)}),
+            "stale" => json!({"status":"stale"}),
+            _ => Value::Null,
+        };
+        json!({"file_id":self.id,"path":self.path,"metadata":self.metadata,"annotation":annotation})
+    }
+
+    fn compact(&self, vocabulary: &HashMap<String, String>) -> Value {
+        let mut view = json!({"file_id":self.id,"path":self.path,"kind":self.metadata["kind"],
+            "modified_date":self.metadata["modified_date"],"status":self.status()});
+        if let Some(data) = self.current(vocabulary) {
+            for key in ["summary", "tags", "standardized_tags"] {
+                if !data[key].is_null() {
+                    view[key] = data[key].clone();
+                }
+            }
+        }
+        view
+    }
+
+    fn select(&self, fields: &[String], vocabulary: &HashMap<String, String>) -> Value {
+        let current = self.current(vocabulary);
+        let mut view = json!({"file_id":self.id});
+        for field in fields {
+            view[field.as_str()] = match field.as_str() {
+                "path" => json!(self.path),
+                "kind" | "bytes" | "modified_date" | "sensitive" => {
+                    self.metadata[field.as_str()].clone()
+                }
+                "metadata" => self.metadata.clone(),
+                "annotation" => self.default_view(vocabulary)["annotation"].clone(),
+                "annotation_status" => json!(self.status()),
+                key => current
+                    .as_ref()
+                    .map_or(Value::Null, |data| data[key].clone()),
+            };
+        }
+        view
+    }
+}
+
+#[derive(clap::Args, serde::Deserialize, Default)]
+pub struct SearchFilters {
+    /// Match a freeform tag exactly (case-insensitive).
+    #[arg(long)]
+    #[serde(default)]
+    tag: Option<String>,
+    /// Match a standardized label exactly (case-insensitive).
+    #[arg(long)]
+    #[serde(default)]
+    label: Option<String>,
+    /// Match the file kind: image, audio, video, archive, document, or other.
+    #[arg(long)]
+    #[serde(default)]
+    kind: Option<String>,
+    /// Match text in the path, summary, tags, or labels (case-insensitive).
+    #[arg(long)]
+    #[serde(default)]
+    text: Option<String>,
+    /// Match the annotation status: current, stale, missing, private, or sensitive.
+    #[arg(long)]
+    #[serde(default)]
+    status: Option<String>,
+    /// Modified on or after this date (YYYY-MM-DD).
+    #[arg(long)]
+    #[serde(default)]
+    modified_after: Option<String>,
+    /// Modified on or before this date (YYYY-MM-DD).
+    #[arg(long)]
+    #[serde(default)]
+    modified_before: Option<String>,
+    /// Continue from a previous next_cursor.
+    #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
+    #[serde(default)]
+    after: i64,
+    /// Maximum matches to return (1 to 100).
+    #[arg(long, default_value_t = 50)]
+    #[serde(default = "default_search_limit")]
+    limit: u32,
+}
+
+fn default_search_limit() -> u32 {
+    50
 }

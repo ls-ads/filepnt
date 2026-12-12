@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::path::Path;
 use std::{
+    collections::BTreeMap,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -13,9 +14,7 @@ use crate::inventory::{Inventory, path_key};
 
 impl Inventory {
     pub fn install(&self, minutes: u32, actor: &str) -> Result<Value> {
-        if !(1..=1440).contains(&minutes) {
-            bail!("schedule must be 1 to 1440 minutes");
-        }
+        crate::limits::check("minutes", u64::from(minutes), 1, crate::limits::MINUTES)?;
         let _lock = self.writer_lock()?;
         let mut hash = blake3::Hasher::new();
         hash.update(&path_key(&self.database));
@@ -34,7 +33,7 @@ impl Inventory {
             .root
             .to_str()
             .context("scheduler requires a UTF-8 root path")?;
-        let args = ["--db", db, "--root", root, "run-job", &id];
+        let args = ["--db", db, "--root", root, "job", "run", &id];
         if [executable, db, root]
             .iter()
             .any(|value| value.chars().any(char::is_control))
@@ -56,16 +55,16 @@ impl Inventory {
         self.db
             .execute("UPDATE jobs SET status='installed' WHERE id=?1", [&id])?;
         self.job_event(actor, "job_installed", &id, json!({"minutes":minutes}))?;
-        Ok(json!({"id":id,"minutes":minutes,"status":"installed","mode":"observe"}))
+        Ok(json!({"job_id":id,"minutes":minutes,"status":"installed","mode":"observe"}))
     }
 
     pub fn jobs(&self) -> Result<Value> {
         let mut statement = self.db.prepare(
-            "SELECT id,cadence,status,last_run,last_finished FROM jobs WHERE root=?1 ORDER BY id",
+            "SELECT id,cadence,status,last_run,strftime('%Y-%m-%dT%H:%M:%SZ',last_finished,'unixepoch') FROM jobs WHERE root=?1 ORDER BY id",
         )?;
         let jobs = statement.query_map([&self.root_key], |r| Ok(json!({
-            "id":r.get::<_,String>(0)?,"minutes":r.get::<_,u32>(1)?,"status":r.get::<_,String>(2)?,
-            "last_run":r.get::<_,Option<i64>>(3)?,"last_finished_unix":r.get::<_,Option<i64>>(4)?,
+            "job_id":r.get::<_,String>(0)?,"minutes":r.get::<_,u32>(1)?,"status":r.get::<_,String>(2)?,
+            "last_run_id":r.get::<_,Option<i64>>(3)?,"last_finished":r.get::<_,Option<String>>(4)?,
             "mode":"observe"
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!(jobs))
@@ -81,7 +80,6 @@ impl Inventory {
         if present {
             unregister(id)?;
             let tx = self.db.unchecked_transaction()?;
-            tx.execute("DELETE FROM job_files WHERE job=?1", [id])?;
             tx.execute(
                 "DELETE FROM jobs WHERE root=?1 AND id=?2",
                 params![self.root_key, id],
@@ -89,7 +87,7 @@ impl Inventory {
             tx.commit()?;
             self.job_event(actor, "job_uninstalled", id, Value::Null)?;
         }
-        Ok(json!({"id":id,"status":"removed"}))
+        Ok(json!({"job_id":id,"status":"removed"}))
     }
 
     pub fn run_job(&mut self, id: &str) -> Result<Value> {
@@ -118,33 +116,13 @@ impl Inventory {
             }
         }
         self.reconcile()?;
+        let previous: Option<i64> =
+            self.db
+                .query_row("SELECT last_run FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
         let mut result = self.scan_locked("scheduler")?;
         let run = result["run_id"].as_i64().context("invalid scan ID")?;
+        let counts = self.changes_since(previous)?;
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT INTO events(root,run,actor,kind,path,native_path,before,after)
-            SELECT ?1,?2,'scheduler',CASE WHEN j.job IS NULL THEN 'job_added' ELSE 'job_modified' END,
-            f.path,f.native_path,j.metadata,f.metadata
-            FROM files f LEFT JOIN job_files j ON j.job=?3 AND j.native_path=f.native_path
-            WHERE f.root=?1 AND (j.job IS NULL OR j.metadata<>f.metadata)",params![self.root_key,run,id])?;
-        tx.execute("INSERT INTO events(root,run,actor,kind,path,native_path,before)
-            SELECT ?1,?2,'scheduler','job_missing',j.path,j.native_path,j.metadata FROM job_files j
-            WHERE j.job=?3 AND NOT EXISTS(SELECT 1 FROM files f WHERE f.root=?1 AND f.native_path=j.native_path)",
-            params![self.root_key,run,id])?;
-        let mut statement = tx.prepare(
-            "SELECT kind,count(*) FROM events WHERE root=?1 AND run=?2
-            AND kind IN ('job_added','job_modified','job_missing') GROUP BY kind",
-        )?;
-        let counts = statement
-            .query_map(params![self.root_key, run], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
-        drop(statement);
-        tx.execute("DELETE FROM job_files WHERE job=?1", [id])?;
-        tx.execute(
-            "INSERT INTO job_files SELECT ?1,native_path,path,metadata FROM files WHERE root=?2",
-            params![id, self.root_key],
-        )?;
         let finished = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         tx.execute(
             "UPDATE jobs SET last_run=?1,last_finished=?2 WHERE id=?3",
@@ -155,6 +133,63 @@ impl Inventory {
         result["changes"] = json!(counts);
         self.job_event("scheduler", "job_completed", id, result.clone())?;
         Ok(result)
+    }
+
+    /// Net changes since a job's previous scan, read from the event ledger.
+    /// A file changed and changed back counts as unchanged.
+    fn changes_since(&self, previous: Option<i64>) -> Result<BTreeMap<&'static str, i64>> {
+        let mut counts = BTreeMap::new();
+        let Some(previous) = previous else {
+            let files: i64 = self.db.query_row(
+                "SELECT count(*) FROM files WHERE root=?1",
+                [&self.root_key],
+                |r| r.get(0),
+            )?;
+            if files > 0 {
+                counts.insert("job_added", files);
+            }
+            return Ok(counts);
+        };
+        let mut statement = self.db.prepare(
+            "WITH ev AS (
+                SELECT id, native_path, kind, before, after FROM events
+                WHERE root=?1 AND native_path IS NOT NULL
+                AND id > (SELECT coalesce(max(id), ?2) FROM events WHERE id=?2 OR run=?2)
+                AND kind IN ('added','modified','missing','external_move','moved')
+            )
+            SELECT
+                (SELECT kind FROM ev x WHERE x.native_path=p.native_path ORDER BY id LIMIT 1),
+                (SELECT kind FROM ev x WHERE x.native_path=p.native_path ORDER BY id DESC LIMIT 1),
+                (SELECT before FROM ev x WHERE x.native_path=p.native_path ORDER BY id LIMIT 1),
+                (SELECT after FROM ev x WHERE x.native_path=p.native_path ORDER BY id DESC LIMIT 1)
+            FROM (SELECT DISTINCT native_path FROM ev) p",
+        )?;
+        let rows = statement.query_map(params![self.root_key, previous], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (first, last, before, after) = row?;
+            let kind = match (first.as_str(), last.as_str()) {
+                ("added", "missing") => continue,
+                ("added", _) => "job_added",
+                (_, "missing") => "job_missing",
+                (first, last)
+                    if matches!(first, "external_move" | "moved")
+                        || matches!(last, "external_move" | "moved") =>
+                {
+                    "job_moved"
+                }
+                _ if before == after => continue,
+                _ => "job_modified",
+            };
+            *counts.entry(kind).or_default() += 1;
+        }
+        Ok(counts)
     }
 
     fn job_event(&self, actor: &str, kind: &str, id: &str, detail: Value) -> Result<()> {

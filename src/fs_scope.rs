@@ -49,22 +49,96 @@ pub fn open(root: &Path, path: &Path) -> Result<File> {
     )?)
 }
 
+/// Seconds and nanoseconds since the Unix epoch, stable across Rust versions.
+fn stamp(time: std::time::SystemTime) -> String {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => format!("{}.{:09}", since.as_secs(), since.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            format!("-{}.{:09}", before.as_secs(), before.subsec_nanos())
+        }
+    }
+}
+
+fn identity(metadata: &cap_std::fs::Metadata) -> Result<String> {
+    Ok(format!(
+        "{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        stamp(metadata.modified()?.into_std())
+    ))
+}
+
+/// Cheap revision for moves: file identity, size and modification time.
+pub fn quick_revision(root: &Path, path: &Path) -> Result<String> {
+    identity(&open(root, path)?.metadata()?)
+}
+
+/// Content revision: quick revision plus a BLAKE3 digest of the bytes.
 pub fn revision(root: &Path, path: &Path) -> Result<String> {
     let file = open(root, path)?;
     let before = file.metadata()?;
     let mut hash = blake3::Hasher::new();
     std::io::copy(&mut &file, &mut hash)?;
-    let after = file.metadata()?;
+    finish(before, file.metadata()?, hash.finalize())
+}
+
+/// Read a file once and return its bytes with the content revision, or `None`
+/// when it exceeds `max` bytes.
+pub fn read_with_revision(root: &Path, path: &Path, max: u64) -> Result<Option<(Vec<u8>, String)>> {
+    use std::io::Read;
+    let file = open(root, path)?;
+    let before = file.metadata()?;
+    if before.len() > max {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    (&file).take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Ok(None);
+    }
+    let revision = finish(before, file.metadata()?, blake3::hash(&data))?;
+    Ok(Some((data, revision)))
+}
+
+fn finish(
+    before: cap_std::fs::Metadata,
+    after: cap_std::fs::Metadata,
+    hash: blake3::Hash,
+) -> Result<String> {
     if before.len() != after.len() || before.modified()? != after.modified()? {
         bail!("file changed while computing its revision");
     }
-    Ok(format!(
-        "{}:{}:{}:{:?}:{}",
-        before.dev(),
-        before.ino(),
-        before.len(),
-        before.modified()?,
-        hash.finalize()
+    Ok(format!("{}:{}", identity(&before)?, hash.to_hex()))
+}
+
+/// Convert a revision written by earlier versions, which embedded the
+/// platform debug format of `SystemTime`, into the stable format.
+pub fn upgrade_revision(old: &str) -> Option<String> {
+    let start = old.find("SystemTime {")?;
+    let end = old[start..].find('}')? + start;
+    let (prefix, debug, suffix) = (&old[..start], &old[start..=end], &old[end + 1..]);
+    let number = |key: &str| -> Option<i128> {
+        let rest = &debug[debug.find(key)? + key.len()..];
+        let digits: String = rest
+            .trim_start_matches([':', ' '])
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse().ok()
+    };
+    let nanos = if let Some(intervals) = number("intervals") {
+        (intervals - 116_444_736_000_000_000) * 100
+    } else {
+        number("tv_sec")? * 1_000_000_000 + number("tv_nsec")?
+    };
+    let sign = if nanos < 0 { "-" } else { "" };
+    let nanos = nanos.unsigned_abs();
+    Some(format!(
+        "{prefix}{sign}{}.{:09}{suffix}",
+        nanos / 1_000_000_000,
+        nanos % 1_000_000_000
     ))
 }
 

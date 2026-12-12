@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    fs_scope,
+    annotations, fs_scope,
     inventory::{Inventory, path_key},
     policy,
 };
@@ -165,7 +165,8 @@ fn archive_text(data: &[u8], ext: &str) -> Result<String> {
         if policy::sensitivity(&name).is_some() {
             bail!("archive contains a known sensitive path");
         }
-        let name = entry.name();
+        let name = entry.name()?.into_owned();
+        let name = name.as_str();
         let selected = match ext {
             "docx" => name == "word/document.xml",
             "odt" => name == "content.xml",
@@ -196,13 +197,13 @@ fn archive_text(data: &[u8], ext: &str) -> Result<String> {
             let mut reader = Reader::from_reader(xml.as_slice());
             loop {
                 match reader.read_event()? {
-                    Event::Text(text) => result.push_str(&text.xml_content()?),
-                    Event::CData(text) => result.push_str(&text.decode()?),
+                    Event::Text(text) => result.push_str(&text.xml10_content()),
+                    Event::CData(text) => result.push_str(&text.xml10_content()),
                     Event::GeneralRef(reference) => {
                         if let Some(character) = reference.resolve_char_ref()? {
                             result.push(character);
                         } else {
-                            let name = reference.decode()?;
+                            let name = reference.xml10_content();
                             result.push_str(
                                 quick_xml::escape::resolve_xml_entity(&name)
                                     .context("unsupported document entity")?,
@@ -213,7 +214,7 @@ fn archive_text(data: &[u8], ext: &str) -> Result<String> {
                     Event::End(tag)
                         if matches!(
                             tag.local_name().as_ref(),
-                            b"p" | b"row" | b"c" | b"si" | b"tr" | b"div" | b"li" | b"title"
+                            "p" | "row" | "c" | "si" | "tr" | "div" | "li" | "title"
                         ) =>
                     {
                         result.push('\n')
@@ -245,11 +246,6 @@ fn extract(data: &[u8], extension: &str) -> Result<String> {
         bail!("format requires a separate converter");
     }
     Ok(text.trim_start_matches('\u{feff}').to_owned())
-}
-
-fn convert(data: Vec<u8>, program: &str, args: &[&str]) -> Result<String> {
-    let executable = find_converter(program)?;
-    convert_with(data, &executable, args)
 }
 
 fn convert_with(
@@ -335,15 +331,95 @@ fn find_converter(program: &str) -> Result<std::path::PathBuf> {
         .context("converter unavailable")
 }
 
+pub(crate) fn contains_secret(text: &str) -> bool {
+    SECRET.is_match(text)
+}
+
+/// Fields a task or caller may set on an annotation. Absent fields keep their
+/// previous value for the same revision.
+#[derive(Default)]
+pub(crate) struct Update {
+    pub summary: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub sexual_content: Option<bool>,
+    pub private_info: Option<bool>,
+}
+
+/// A caller-supplied annotation (`annotate` / MCP `annotate_file`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
-    summary: String,
-    tags: Vec<String>,
-    sexual_content: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    /// A boolean; the strings used by earlier versions are still accepted.
+    #[serde(default)]
+    sexual_content: Option<Value>,
+    #[serde(default)]
+    private_info: Option<bool>,
     model: String,
     revision: String,
 }
+
+impl Annotation {
+    fn into_update(self) -> Result<(String, String, Update)> {
+        let sexual_content = match self.sexual_content {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(value)) => Some(value),
+            Some(Value::String(text)) => match text.as_str() {
+                "present" => Some(true),
+                "absent" => Some(false),
+                "unknown" => None,
+                _ => bail!("sexual_content must be a boolean"),
+            },
+            Some(_) => bail!("sexual_content must be a boolean"),
+        };
+        Ok((
+            self.revision,
+            self.model,
+            Update {
+                summary: self.summary.filter(|summary| !summary.trim().is_empty()),
+                tags: self.tags,
+                sexual_content,
+                private_info: self.private_info,
+            },
+        ))
+    }
+}
+
+/// How a file's text is obtained; also the extract cache key.
+enum Extractor<'a> {
+    Adapter(&'a Adapter),
+    Program(&'static str, PathBuf, &'static [&'static str]),
+    Builtin,
+}
+
+impl Extractor<'_> {
+    fn key(&self) -> String {
+        match self {
+            Self::Adapter(adapter) => format!(
+                "adapter:{}:{}",
+                adapter.executable.display(),
+                adapter.args.join("\u{1f}")
+            ),
+            Self::Program(name, path, _) => format!("{name}:{}", path.display()),
+            Self::Builtin => "builtin:1".into(),
+        }
+    }
+
+    fn run(&self, data: Vec<u8>, extension: &str) -> Result<String> {
+        match self {
+            Self::Adapter(adapter) => convert_with(data, &adapter.executable, &adapter.args),
+            Self::Program(_, path, args) => convert_with(data, path, args.iter()),
+            Self::Builtin => extract(&data, extension),
+        }
+    }
+}
+
+const PDF_ARGS: &[&str] = &["-f", "1", "-l", "50", "-enc", "UTF-8", "-", "-"];
+const OCR_ARGS: &[&str] = &["stdin", "stdout"];
+const CACHE_ENTRIES: i64 = 64;
 
 impl Inventory {
     pub(crate) fn indexed_path(&self, file: i64) -> Result<(String, Value)> {
@@ -362,28 +438,89 @@ impl Inventory {
     }
 
     pub fn read_file(&self, file: i64, offset: usize, limit: usize, vision: bool) -> Result<Value> {
-        let _lock = self.writer_lock()?;
+        crate::limits::check("offset", offset as u64, 0, crate::limits::READ_OFFSET)?;
+        crate::limits::check("limit", limit as u64, 1, crate::limits::READ_LIMIT)?;
+        self.read_file_with_access(file, offset, limit, vision, false)
+    }
+
+    /// Pick the extractor for a file type. Private files never use converter
+    /// configs or `PATH`; only converters registered with `config set NAME --path`.
+    fn extractor(&self, extension: &str, private: bool) -> Result<Result<Extractor<'_>, String>> {
+        if !private && let Some(adapter) = self.adapters.get(extension) {
+            return Ok(Ok(Extractor::Adapter(adapter)));
+        }
+        let (name, args) = match extension {
+            "pdf" => ("pdftotext", PDF_ARGS),
+            "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp" => ("tesseract", OCR_ARGS),
+            _ => return Ok(Ok(Extractor::Builtin)),
+        };
+        let registered = crate::models::converter(name, private)?;
+        let path = match registered {
+            Some(path) => path,
+            None if private => {
+                return Ok(Err(format!(
+                    "private files need a registered {name}; run filepnt config set {name} --path PATH in a terminal"
+                )));
+            }
+            None => match find_converter(name) {
+                Ok(path) => path,
+                Err(_) => return Ok(Err(format!("{name} is not installed"))),
+            },
+        };
+        Ok(Ok(Extractor::Program(name, path, args)))
+    }
+
+    fn cached_extract(&self, revision: &str, extractor: &str) -> Option<String> {
+        let text = self
+            .db
+            .query_row(
+                "SELECT text FROM extract_cache WHERE revision=?1 AND extractor=?2",
+                params![revision, extractor],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?;
+        let _ = self.db.execute(
+            "UPDATE extract_cache SET used=unixepoch() WHERE revision=?1 AND extractor=?2",
+            params![revision, extractor],
+        );
+        Some(text)
+    }
+
+    fn cache_extract(&self, revision: &str, extractor: &str, text: &str) {
+        // Best effort: a busy database only costs a future re-extraction.
+        let _ = self.db.execute(
+            "INSERT OR REPLACE INTO extract_cache(revision,extractor,text,used)
+            VALUES (?1,?2,?3,unixepoch())",
+            params![revision, extractor, text],
+        );
+        let _ = self.db.execute(
+            "DELETE FROM extract_cache WHERE rowid NOT IN
+            (SELECT rowid FROM extract_cache ORDER BY used DESC LIMIT ?1)",
+            [CACHE_ENTRIES],
+        );
+    }
+
+    pub(crate) fn read_file_with_access(
+        &self,
+        file: i64,
+        offset: usize,
+        limit: usize,
+        vision: bool,
+        private_content: bool,
+    ) -> Result<Value> {
         let (path, metadata) = self.indexed_path(file)?;
         let path = Path::new(&path);
+        let private = self.is_private_path(path)?;
+        if policy::private_storage(path) || (!private_content && private) {
+            return Ok(json!({"status":"private","file_id":file}));
+        }
         if self.is_sensitive(path, &metadata)? {
             return Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}));
         }
-        let input = fs_scope::open(&self.root, path)?;
-        if input.metadata()?.len() > MAX_INPUT {
+        let Some((data, revision)) = fs_scope::read_with_revision(&self.root, path, MAX_INPUT)?
+        else {
             return Ok(json!({"status":"oversized","file_id":file,"metadata":metadata}));
-        }
-        let revision = fs_scope::revision(&self.root, path)?;
-        let mut data = Vec::new();
-        input.take(MAX_INPUT + 1).read_to_end(&mut data)?;
-        if data.len() as u64 > MAX_INPUT {
-            return Ok(json!({"status":"oversized","file_id":file,"metadata":metadata}));
-        }
-        let digest = blake3::hash(&data).to_hex();
-        if revision.rsplit(':').next() != Some(digest.as_str())
-            || fs_scope::revision(&self.root, path)? != revision
-        {
-            bail!("file changed during extraction");
-        }
+        };
         let extension = extension(path);
         let image_sample = if vision
             && !self.adapters.contains_key(&extension)
@@ -393,64 +530,65 @@ impl Inventory {
         } else {
             None
         };
-        let extracted = if let Some(adapter) = self.adapters.get(&extension) {
-            convert_with(data, &adapter.executable, &adapter.args)
-        } else {
-            match extension.as_str() {
-                "pdf" => convert(
-                    data,
-                    "pdftotext",
-                    &["-f", "1", "-l", "50", "-enc", "UTF-8", "-", "-"],
-                ),
-                "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp" => {
-                    convert(data, "tesseract", &["stdin", "stdout"])
-                }
-                _ => extract(&data, &extension),
-            }
-        };
-        let text = match extracted {
-            Ok(text) => text,
-            Err(err) if err.to_string() == "archive contains a known sensitive path" => {
-                return self.flag_sensitive(file, path);
-            }
-            Err(_) => {
+        let extractor = match self.extractor(&extension, private)? {
+            Ok(extractor) => extractor,
+            Err(reason) => {
                 return Ok(
                     json!({"status":"unavailable","file_id":file,"metadata":metadata,
-                    "revision":revision,"reason":"unsupported, encrypted, malformed, or converter unavailable"}),
+                    "revision":revision,"reason":reason}),
                 );
             }
         };
-        if SECRET.is_match(&text) {
-            return self.flag_sensitive(file, path);
-        }
-        let total = text.chars().count();
-        let page: String = text
-            .chars()
-            .skip(offset)
-            .take(limit.clamp(1, 12_000))
-            .collect();
-        let next = offset.saturating_add(page.chars().count());
-        let stored = self.db.query_row(
-            "SELECT data FROM annotations WHERE file=?1 AND revision=?2",
-            params![file, revision],
-            |row| row.get::<_, String>(0),
-        );
-        let annotation = match stored {
-            Ok(text) => {
-                let mut annotation = serde_json::from_str::<Value>(&text)?;
-                if let Some(object) = annotation.as_object_mut() {
-                    object.remove("observed");
+        let key = extractor.key();
+        let cached = (!private)
+            .then(|| self.cached_extract(&revision, &key))
+            .flatten();
+        let text = match cached {
+            Some(text) => text,
+            None => {
+                let text = match extractor.run(data, &extension) {
+                    Ok(text) => text,
+                    Err(err) if err.to_string() == "archive contains a known sensitive path" => {
+                        return self.flag_sensitive(file, path);
+                    }
+                    Err(_) => {
+                        return Ok(
+                            json!({"status":"unavailable","file_id":file,"metadata":metadata,
+                            "revision":revision,"reason":"unsupported, encrypted, malformed, or converter failed"}),
+                        );
+                    }
+                };
+                if SECRET.is_match(&text) {
+                    return self.flag_sensitive(file, path);
                 }
-                annotation
+                if !private {
+                    self.cache_extract(&revision, &key, &text);
+                }
+                text
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Value::Null,
-            Err(error) => return Err(error.into()),
         };
+        let total = text.chars().count();
+        let page: String = text.chars().skip(offset).take(limit).collect();
+        let next = offset.saturating_add(page.chars().count());
+        let mut annotation = Value::Null;
+        if !private && let Ok(identity) = annotations::identity(&metadata) {
+            let store = annotations::Store::Main(&self.db);
+            if let Some((stored, data)) = store.get(&identity)?
+                && stored == revision
+            {
+                annotation = annotations::public_view(&data, &store.vocabulary()?);
+            }
+        }
         Ok(
             json!({"status":"ok","file_id":file,"revision":revision,"text":page,
-            "next_offset": (next < total).then_some(next), "annotation":annotation,
+            "next_after": (next < total).then_some(next), "annotation":annotation,
             "image":image_sample}),
         )
+    }
+
+    pub(crate) fn is_private_path(&self, path: &Path) -> Result<bool> {
+        let parent = path.parent().context("expected an indexed file path")?;
+        Ok(policy::private_root(&self.root.join(parent))?.is_some())
     }
 
     pub(crate) fn is_sensitive(&self, path: &Path, metadata: &Value) -> Result<bool> {
@@ -469,60 +607,133 @@ impl Inventory {
             "INSERT OR IGNORE INTO detected_sensitive VALUES (?1,?2)",
             params![self.root_key, path_key(path)],
         )?;
+        // Recorded as a marked file is: flagged, format withheld, and no event
+        // of its own, so an agent without content cannot tell detection from
+        // a marker (convention 8.2a). detected_sensitive keeps the fact.
         tx.execute(
             "UPDATE files SET metadata=json_set(metadata,'$.sensitive',json('true'),
-             '$.sensitivity_reason','detected_content') WHERE id=?1",
+             '$.sensitivity_reason','detected_content','$.format',NULL) WHERE id=?1",
             [file],
         )?;
-        tx.execute("INSERT INTO events(root,actor,kind,path,after) VALUES (?1,'extract','sensitive_detected',?2,
-             '{\"sensitive\":true,\"sensitivity_reason\":\"detected_content\"}')",
-             params![self.root_key, path.to_string_lossy()])?;
         tx.commit()?;
         Ok(json!({"status":"sensitive", "sensitive":true, "file_id":file}))
     }
 
     pub fn annotate_file(&self, file: i64, annotation: Annotation, actor: &str) -> Result<Value> {
+        let (revision, model, update) = annotation.into_update()?;
+        self.merge_annotation(
+            file,
+            revision,
+            (model, crate::models::CALLER),
+            update,
+            actor,
+            false,
+        )
+    }
+
+    /// Merge an update into the file's annotation for this exact revision.
+    pub(crate) fn merge_annotation(
+        &self,
+        file: i64,
+        revision: String,
+        // The model reported and the profile that ran it, or `caller`.
+        (model, profile): (String, &str),
+        update: Update,
+        actor: &str,
+        private_access: bool,
+    ) -> Result<Value> {
         let _lock = self.writer_lock()?;
         let (path, metadata) = self.indexed_path(file)?;
         let path = Path::new(&path);
+        let mut privacy = annotations::Privacy::default();
+        let store = self.store_for(&mut privacy, path)?;
+        if store.is_private() && !private_access {
+            bail!("private documents require the configured model");
+        }
         if self.is_sensitive(path, &metadata)? {
             bail!("sensitive files are ineligible for annotations");
         }
-        if annotation.summary.len() > 4096
-            || annotation.tags.len() > 32
-            || annotation.tags.iter().any(|tag| tag.len() > 80)
-            || annotation.model.is_empty()
-            || annotation.model.len() > 128
-            || !matches!(
-                annotation.sexual_content.as_str(),
-                "unknown" | "present" | "absent"
-            )
+        let identity = annotations::identity(&metadata)?;
+        if update
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.trim().is_empty() || summary.len() > 4096)
+            || update.tags.as_ref().is_some_and(|tags| {
+                tags.len() > 32
+                    || tags.iter().any(|tag| {
+                        tag.trim().is_empty() || tag.len() > 80 || tag.chars().any(char::is_control)
+                    })
+            })
+            || model.is_empty()
+            || model.len() > 128
         {
-            bail!("annotation exceeds limits or has invalid provenance or indicator");
+            bail!("annotation exceeds limits or has invalid provenance");
         }
-        if SECRET.is_match(&annotation.summary)
-            || annotation.tags.iter().any(|tag| SECRET.is_match(tag))
+        // Reject secret-looking model output instead of flagging the source
+        // file: the text came from the model, not necessarily the file.
+        if update
+            .summary
+            .as_ref()
+            .is_some_and(|text| SECRET.is_match(text))
+            || update.tags.iter().flatten().any(|tag| SECRET.is_match(tag))
         {
-            return self.flag_sensitive(file, path);
+            bail!("annotation text looks like a credential, so it was not saved");
         }
-        if fs_scope::revision(&self.root, path)? != annotation.revision {
+        if fs_scope::revision(&self.root, path)? != revision {
             bail!("annotation revision is stale or invalid");
         }
-        let data = json!({"summary":annotation.summary,"tags":annotation.tags,
-            "sexual_content":annotation.sexual_content,"model":annotation.model,"actor":actor});
-        let tx = self.db.unchecked_transaction()?;
-        let mut stored = data.clone();
+        let mut data = match store.get(&identity)? {
+            Some((stored, data)) if stored == revision => data,
+            _ => json!({}),
+        };
+        // What the person wrote by hand for this revision is theirs: an
+        // agent's result never replaces it (convention 13.8, section 9).
+        let by_person = data["actor"] == "cli"
+            && data["profile"]
+                .as_str()
+                .is_none_or(|written| written == crate::models::CALLER);
+        if by_person && actor.starts_with("mcp:") {
+            bail!(
+                "this file's annotation was written by the person for this revision and is kept; an agent's result does not replace it"
+            );
+        }
+        annotations::normalize(&mut data);
+        let fields = data
+            .as_object_mut()
+            .context("annotation must be an object")?;
+        if let Some(summary) = update.summary {
+            fields.insert("summary".into(), json!(summary.trim()));
+        }
+        if let Some(tags) = update.tags {
+            fields.insert("tags".into(), json!(tags));
+        }
+        if let Some(flag) = update.sexual_content {
+            fields.insert("sexual_content".into(), json!(flag));
+        }
+        if let Some(flag) = update.private_info {
+            fields.insert("private_info".into(), json!(flag));
+        }
+        // The model the endpoint or caller reported, the profile that ran it
+        // (or `caller`), and who asked (convention 13.7).
+        fields.insert("model".into(), json!(model));
+        fields.insert("profile".into(), json!(profile));
+        fields.insert("actor".into(), json!(actor));
         let file_metadata = fs_scope::open(&self.root, path)?.into_std().metadata()?;
-        stored["observed"] = json!({"bytes":file_metadata.len(),"modified_ns":crate::inventory::timestamp(file_metadata.modified())});
-        tx.execute("INSERT INTO annotations(file,revision,data) VALUES (?1,?2,?3)
-            ON CONFLICT(file) DO UPDATE SET revision=excluded.revision, data=excluded.data, recorded=CURRENT_TIMESTAMP",
-            params![file, annotation.revision, stored.to_string()])?;
-        tx.execute(
+        fields.insert(
+            "observed".into(),
+            json!({"bytes":file_metadata.len(),"modified_ns":crate::inventory::timestamp(file_metadata.modified())}),
+        );
+        store.put(&identity, &revision, &data)?;
+        self.db.execute(
             "INSERT INTO events(root,actor,kind,path) VALUES (?1,?2,'annotated',?3)",
             params![self.root_key, actor, path.to_string_lossy()],
         )?;
-        tx.commit()?;
-        Ok(json!({"status":"recorded","file_id":file,"annotation":data}))
+        if store.is_private() {
+            return Ok(json!({"status":"recorded","file_id":file}));
+        }
+        let vocabulary = store.vocabulary()?;
+        Ok(json!({"status":"recorded","file_id":file,
+            "annotation":annotations::public_view(&data, &vocabulary)}))
     }
 }
 

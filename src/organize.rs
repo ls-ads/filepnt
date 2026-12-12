@@ -105,13 +105,16 @@ fn component(metadata: &Value, part: &str) -> String {
 }
 
 impl Inventory {
-    pub fn plans(&self, limit: u32) -> Result<Value> {
+    /// Plans newest first; `before` is the last plan_id of the previous page,
+    /// or 0 for the first.
+    pub fn plans(&self, before: i64, limit: u32) -> Result<Value> {
         let mut statement = self.db.prepare(
             "SELECT p.id,p.scheme,p.status,
             (SELECT count(*) FROM moves m WHERE m.plan=p.id AND m.status='ready')
-            FROM plans p WHERE p.root=?1 ORDER BY p.id DESC LIMIT ?2",
+            FROM plans p WHERE p.root=?1 AND (?2 = 0 OR p.id < ?2) ORDER BY p.id DESC LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![self.root_key, limit.clamp(1, 100)], |row| {
+        crate::limits::check("limit", u64::from(limit), 1, crate::limits::LIST)?;
+        let rows = statement.query_map(params![self.root_key, before, limit + 1], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -127,7 +130,13 @@ impl Inventory {
                 "status":status,"ready":ready}),
             );
         }
-        Ok(json!(plans))
+        let more = plans.len() > limit as usize;
+        plans.truncate(limit as usize);
+        let next = plans
+            .last()
+            .filter(|_| more)
+            .map(|plan| plan["plan_id"].clone());
+        Ok(json!({"items":plans,"next_after":next}))
     }
 
     pub fn plan(&mut self, scheme: &str, order: Option<&str>, actor: &str) -> Result<Value> {
@@ -185,7 +194,9 @@ impl Inventory {
                 let status = if path_key(source_path) != key {
                     detail = Some("path requires native encoding");
                     "skipped"
-                } else if self.is_sensitive(source_path, &metadata)? {
+                } else if self.is_sensitive(source_path, &metadata)?
+                    || self.is_private_path(source_path)?
+                {
                     detail = Some("sensitive file");
                     "skipped"
                 } else if target == source_path {
@@ -197,7 +208,7 @@ impl Inventory {
                     detail = Some("destination exists or cannot be safely opened");
                     "conflict"
                 } else {
-                    match fs_scope::revision(&self.root, source_path) {
+                    match fs_scope::quick_revision(&self.root, source_path) {
                         Ok(value) => {
                             revision = value;
                             "ready"
@@ -236,6 +247,12 @@ impl Inventory {
     }
 
     pub fn show_plan(&self, plan: i64, after: i64) -> Result<Value> {
+        self.show_plan_page(plan, after, 50)
+    }
+
+    /// One page of a plan's moves, `limit` (1 to 100) at a time.
+    pub fn show_plan_page(&self, plan: i64, after: i64, limit: u32) -> Result<Value> {
+        crate::limits::check("limit", u64::from(limit), 1, crate::limits::LIST)?;
         let (scan, scheme, status): (i64, String, String) = self
             .db
             .query_row(
@@ -252,10 +269,12 @@ impl Inventory {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        let moves = self.moves(plan, after, None, 50)?;
+        let mut moves = self.moves(plan, after, None, limit + 1)?;
+        let more = moves.len() > limit as usize;
+        moves.truncate(limit as usize);
         Ok(
             json!({"plan_id":plan,"scan_id":scan,"scheme":serde_json::from_str::<Value>(&scheme)?,
-            "status":status,"counts":counts,"next_after":moves.last().map(|item| item.id),"items":moves}),
+            "status":status,"counts":counts,"next_after":moves.last().filter(|_| more).map(|item| item.id),"items":moves}),
         )
     }
 
@@ -304,7 +323,8 @@ impl Inventory {
                 let target = Path::new(&item.source);
                 let ready = !fs_scope::exists(&self.root, target).unwrap_or(true)
                     && !policy::target_excluded(&self.root, target)?
-                    && fs_scope::revision(&self.root, source).is_ok_and(|rev| rev == item.revision);
+                    && fs_scope::quick_revision(&self.root, source)
+                        .is_ok_and(|rev| rev == item.revision);
                 let status = if ready { "ready" } else { "conflict" };
                 tx.execute(
                     "INSERT INTO moves(plan,file,source,target,revision,status,detail)
@@ -326,7 +346,11 @@ impl Inventory {
             params![self.root_key, scan, actor, plan.to_string()],
         )?;
         tx.commit()?;
-        self.show_plan(plan, 0)
+        let mut preview = self.show_plan(plan, 0)?;
+        preview["note"] = json!(format!(
+            "nothing has moved yet: apply plan {plan} to reverse plan {original}"
+        ));
+        Ok(preview)
     }
 
     pub fn apply(&mut self, plan: i64, actor: &str) -> Result<Value> {
@@ -376,7 +400,7 @@ impl Inventory {
                     .execute("UPDATE moves SET status='intent' WHERE id=?1", [item.id])?;
                 fs_scope::rename(&self.root, Path::new(&item.source), Path::new(&item.target))
                     .with_context(|| format!("move {} to {}", item.source, item.target))?;
-                if fs_scope::revision(&self.root, Path::new(&item.target))? != item.revision {
+                if fs_scope::quick_revision(&self.root, Path::new(&item.target))? != item.revision {
                     bail!("destination changed during move; operation requires reconciliation");
                 }
                 self.finish_move(plan, &item, actor)?;
@@ -392,9 +416,11 @@ impl Inventory {
         let target = Path::new(&item.target);
         let (_, metadata) = self.indexed_path(item.file_id)?;
         if self.is_sensitive(source, &metadata)?
+            || self.is_private_path(source)?
+            || self.is_private_path(target)?
             || policy::target_excluded(&self.root, target)?
             || fs_scope::exists(&self.root, target)?
-            || fs_scope::revision(&self.root, source)? != item.revision
+            || fs_scope::quick_revision(&self.root, source)? != item.revision
         {
             bail!("move precondition changed for {}", item.source);
         }
@@ -448,10 +474,10 @@ impl Inventory {
             for item in self.moves(plan, 0, Some("intent"), 128)? {
                 let source = Path::new(&item.source);
                 let target = Path::new(&item.target);
-                let at_source =
-                    fs_scope::revision(&self.root, source).is_ok_and(|rev| rev == item.revision);
-                let at_target =
-                    fs_scope::revision(&self.root, target).is_ok_and(|rev| rev == item.revision);
+                let at_source = fs_scope::quick_revision(&self.root, source)
+                    .is_ok_and(|rev| rev == item.revision);
+                let at_target = fs_scope::quick_revision(&self.root, target)
+                    .is_ok_and(|rev| rev == item.revision);
                 match (at_source, at_target) {
                     (true, false) => {
                         self.db

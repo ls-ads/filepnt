@@ -1,182 +1,1292 @@
+mod annotations;
+mod config;
 mod content;
+mod folders;
 mod fs_scope;
 mod inventory;
 mod jobs;
+mod limits;
 mod mcp;
+mod model_client;
+mod models;
+mod operations;
 mod organize;
+mod paging;
 mod policy;
-mod viewer;
+mod standardize;
+mod tasks;
+mod text;
+mod tui;
 
 use std::{
+    env, fs,
     io::{IsTerminal, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 
 #[derive(Parser)]
-#[command(about = "Inventory files and follow their history")]
+#[command(
+    about = "Inventory files and follow their history",
+    version,
+    subcommand_required = true,
+    after_help = "Run `filepnt DIRECTORY` or `filepnt view DIRECTORY` to open the viewer."
+)]
 struct Args {
-    /// SQLite database path, outside the directory being inventoried.
-    #[arg(long)]
-    db: PathBuf,
-    /// Directory this process is scoped to.
-    #[arg(long)]
-    root: PathBuf,
+    /// Override the per-user SQLite database with a path outside the inventory root.
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    /// Directory this process is scoped to, for scripts and installed jobs.
+    #[arg(long, global = true, hide = true)]
+    root: Option<PathBuf>,
     /// Local JSON configuration for optional converters.
-    #[arg(long)]
+    #[arg(long, global = true)]
     adapters: Option<PathBuf>,
+    /// Print the result as JSON, in the schema the MCP tool returns.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
+/// The folder a command works on.
+#[derive(clap::Args, Clone)]
+struct Target {
+    /// Folder to work on.
+    #[arg(value_name = "DIRECTORY")]
+    directory: Option<PathBuf>,
+}
+
+/// Powers an MCP server is started with (convention 8).
+#[derive(clap::Args, Clone, Copy)]
+struct Powers {
+    /// Enable the tool that returns dotenv variable names.
+    #[arg(long)]
+    allow_env_names: bool,
+    /// Let the agent receive and submit file content: extracts, caller-mode tasks, and summaries, tags and flags.
+    #[arg(long)]
+    allow_content: bool,
+    /// Let the agent have a registered model annotate files and standardize tags.
+    #[arg(long)]
+    allow_annotate: bool,
+    /// Let the agent delete old ledger history (each call still needs confirm: true).
+    #[arg(long)]
+    allow_prune: bool,
+    /// Allow explicit JPEG samples in MCP content results.
+    #[arg(long, requires = "allow_content")]
+    allow_vision: bool,
+    /// Let the MCP process apply reviewed move plans.
+    #[arg(long)]
+    allow_apply: bool,
+    /// Let the MCP process add or remove scheduled jobs.
+    #[arg(long)]
+    allow_schedule: bool,
+}
+
+impl Powers {
+    fn flags(&self) -> Vec<&'static str> {
+        [
+            (self.allow_env_names, "--allow-env-names"),
+            (self.allow_content, "--allow-content"),
+            (self.allow_annotate, "--allow-annotate"),
+            (self.allow_prune, "--allow-prune"),
+            (self.allow_vision, "--allow-vision"),
+            (self.allow_apply, "--allow-apply"),
+            (self.allow_schedule, "--allow-schedule"),
+        ]
+        .into_iter()
+        .filter_map(|(granted, flag)| granted.then_some(flag))
+        .collect()
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Record a metadata snapshot and its changes.
-    Index,
+    /// List registered model profiles.
+    #[command(name = "internal-models")]
+    Models,
+    /// Per-user setup: model profiles, converters, and the folders agents' powers may act on.
+    #[command(args_conflicts_with_subcommands = true)]
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+        /// Older form of `config set NAME`, kept while modelpnt moves to it.
+        #[arg(long, value_name = "NAME", hide = true)]
+        model: Option<String>,
+        #[arg(long, hide = true, requires = "model")]
+        endpoint: Option<String>,
+        #[arg(long, hide = true, requires = "model")]
+        model_id: Option<String>,
+        #[arg(long, hide = true, requires = "model")]
+        api_key_env: Option<String>,
+        #[arg(long, hide = true, requires = "model")]
+        env_file: Option<PathBuf>,
+        #[arg(long, hide = true, requires = "model", conflicts_with = "public")]
+        private: bool,
+        #[arg(long, hide = true, requires = "model")]
+        public: bool,
+    },
+    /// Mark a folder private or public.
+    Folder {
+        #[command(subcommand)]
+        action: FolderAction,
+    },
+    /// Summarize this inventory: files, annotation status, last scan, jobs and models.
+    Status {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Find files by tag, label, kind, status, date or text.
+    Search {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        filters: inventory::SearchFilters,
+    },
+    /// Delete ledger events older than a number of days (needs --yes: it cannot be undone).
+    Prune {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        keep_days: u32,
+        /// Reclaim disk space afterwards.
+        #[arg(long)]
+        vacuum: bool,
+        /// Confirm deleting history, which cannot be undone.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Report problems: database integrity, moves needing reconciliation, and model setup. Exits 1 on findings.
+    Check {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// List every operation as MCP tools/list does, and the model tasks.
+    Tools,
+    /// Start a background scan and return its run ID for `run show`.
+    #[command(name = "internal-start-index")]
+    StartIndex {
+        #[command(flatten)]
+        target: Target,
+        /// Include subfolders in the snapshot.
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Run predefined tasks over many files with one index refresh and model connection.
+    #[command(name = "internal-annotate")]
+    Annotate {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        batch: tasks::BatchOptions,
+    },
+    /// Record a metadata snapshot of the directory's top level and its changes.
+    Index {
+        #[command(flatten)]
+        target: Target,
+        /// Include subfolders in the snapshot.
+        #[arg(long)]
+        recursive: bool,
+    },
     #[command(hide = true)]
-    RunIndex { id: i64 },
+    RunIndex {
+        #[command(flatten)]
+        target: Target,
+        run_id: i64,
+    },
     /// Show the status of an inventory run.
-    RunStatus { id: i64 },
-    /// List the latest successful inventory as JSON.
+    #[command(name = "internal-run-status")]
+    RunStatus {
+        #[command(flatten)]
+        target: Target,
+        run_id: i64,
+    },
+    /// List the latest successful inventory.
+    #[command(name = "internal-files")]
     Files {
-        #[arg(long, default_value_t = 0)]
+        #[command(flatten)]
+        target: Target,
+        /// Continue from a previous next_cursor.
+        #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
         after: i64,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        /// Comma-separated fields to return besides file_id, e.g. path,kind,summary,tags.
+        #[arg(long, value_delimiter = ',')]
+        fields: Option<Vec<String>>,
     },
-    /// Read recent events as JSON.
+    /// Read recent events.
+    #[command(name = "internal-history")]
     History {
+        #[command(flatten)]
+        target: Target,
+        /// Continue from a previous next_cursor.
+        #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
+        after: i64,
+        /// Number of events to list (1 to 100).
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
     /// Inspect variable names in an explicitly selected root-relative .env file.
-    EnvNames { path: PathBuf },
+    EnvNames {
+        #[command(flatten)]
+        target: Target,
+        /// Root-relative path of the .env file.
+        path: PathBuf,
+    },
     /// List organization presets and their components.
+    #[command(name = "internal-schemes")]
     Schemes,
-    /// List recent organization and undo plans.
-    Plans,
+    /// List recent organization and revert plans.
+    #[command(name = "internal-plans")]
+    Plans {
+        #[command(flatten)]
+        target: Target,
+        /// Continue from a previous next_cursor.
+        #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
+        after: i64,
+        /// Number of plans to list (1 to 100).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// Index the root and preview organization.
+    #[command(name = "internal-plan")]
     Plan {
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         scheme: String,
         #[arg(long)]
         order: Option<String>,
     },
     /// Inspect a saved plan.
+    #[command(name = "internal-show-plan")]
     ShowPlan {
-        id: i64,
-        #[arg(long, default_value_t = 0)]
+        #[command(flatten)]
+        target: Target,
+        plan_id: i64,
+        /// Continue from a previous next_cursor.
+        #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
         after: i64,
+        /// Number of moves to show (1 to 100).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
     },
     /// Apply the ready items of a reviewed plan.
-    Apply { id: i64 },
-    /// Index the root and preview reversing a plan's completed moves.
-    Undo { id: i64 },
+    #[command(name = "internal-apply")]
+    Apply {
+        #[command(flatten)]
+        target: Target,
+        plan_id: i64,
+    },
+    /// Plan the reversal of an applied plan as a new plan. Nothing moves until `plan apply`.
+    #[command(name = "internal-undo")]
+    Undo {
+        #[command(flatten)]
+        target: Target,
+        plan_id: i64,
+    },
     /// Read a bounded text page from an indexed file.
+    #[command(name = "internal-read")]
     Read {
+        #[command(flatten)]
+        target: Target,
         file_id: i64,
+        /// Start at this character.
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Continue from a previous next_cursor.
+        #[arg(long = "cursor", id = "cursor", conflicts_with = "offset")]
+        after: Option<usize>,
+        /// Characters to return (1 to 12000).
         #[arg(long, default_value_t = 4000)]
         limit: usize,
         /// Include a reduced JPEG after local OCR and secret checks.
         #[arg(long)]
         image: bool,
     },
-    /// Save a revision-bound annotation supplied as JSON on stdin.
-    Annotate { file_id: i64 },
-    /// Schedule metadata-only scans at a fixed minute interval.
+    /// Save annotations by hand.
+    Annotation {
+        #[command(subcommand)]
+        action: AnnotationAction,
+    },
+    /// Prepare a document summary task or run it with a configured model. `file summarize FILE` works without a directory.
+    #[command(name = "internal-summarize")]
+    Summarize {
+        #[command(flatten)]
+        file: FileArgs,
+        #[command(flatten)]
+        options: tasks::Options,
+    },
+    /// Prepare a document tagging task or run it with a configured model. `file tag FILE` works without a directory.
+    #[command(name = "internal-tag")]
+    Tag {
+        #[command(flatten)]
+        file: FileArgs,
+        #[command(flatten)]
+        options: tasks::Options,
+    },
+    /// Prepare a document content classification or run it with a configured model. `file classify FILE` works without a directory.
+    #[command(name = "internal-classify")]
+    Classify {
+        #[command(flatten)]
+        file: FileArgs,
+        #[command(flatten)]
+        options: tasks::Options,
+    },
+    /// Save a prepared task's result supplied as JSON on stdin.
+    #[command(name = "internal-save-task")]
+    SaveTask {
+        #[command(flatten)]
+        file: FileArgs,
+        /// The prepared task: summarize, tag or classify, the comma-separated
+        /// combination prepared together, or standardize_tags (then give
+        /// only the folder).
+        #[arg(long)]
+        task: String,
+    },
+    /// List the model tasks filepnt can run or prepare.
+    #[command(name = "internal-task-list")]
+    TaskList,
+    /// Show a task's prompt and output schema.
+    #[command(name = "internal-task-show")]
+    TaskShow {
+        /// A task from `filepnt task list`, or file tasks joined by commas.
+        task: String,
+    },
+    /// Group existing freeform tags and apply standardized labels within the inventory.
+    #[command(name = "internal-standardize-tags")]
+    StandardizeTags {
+        #[command(flatten)]
+        target: Target,
+        /// Registered model, or caller to prepare the mapping task.
+        #[arg(long)]
+        model: String,
+        /// Stop between batches once a registered model has used this many tokens.
+        #[arg(long)]
+        budget_tokens: Option<u64>,
+    },
+    /// Manage scheduled metadata-only scans.
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
+    },
+    /// Print the setup that registers filepnt's MCP server with a client; nothing is changed.
     Install {
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(INSTALL_TARGETS))]
+        client: String,
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        powers: Powers,
+    },
+    /// Execute an installed job (kept for jobs installed before `job run`).
+    #[command(hide = true)]
+    RunJob { job_id: String },
+    /// Follow events in an interactive terminal.
+    View {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Serve inventory tools over local MCP stdio.
+    Mcp {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        powers: Powers,
+    },
+}
+
+const INSTALL_TARGETS: &[&str] = &["mcp-claude-code", "mcp-opencode"];
+
+/// A file given by path alone, or by ID within a directory.
+#[derive(clap::Args)]
+struct FileArgs {
+    /// Folder holding the file; omit it to give a file path instead.
+    #[arg(value_name = "DIRECTORY")]
+    directory: Option<PathBuf>,
+    /// File ID within the directory, or a file path when no directory is given.
+    #[arg(value_name = "FILE_ID")]
+    file_id: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Show where the configuration and data live, and whether the configuration is trusted.
+    Path,
+    /// List model profiles, converters and folder allowances.
+    List,
+    /// Show one model profile, converter or folder allowance.
+    Show { name: String },
+    /// Create or change a model profile, converter or folder allowance; grants ask you to type its name.
+    #[command(
+        after_help = "Examples:\n  filepnt config set local --endpoint http://127.0.0.1:8000/v1 --model MODEL_ID --key-env MODEL_API_KEY\n  filepnt config set pdftotext --path /usr/bin/pdftotext\n  filepnt config set ~/Documents --allow content,annotate"
+    )]
+    Set {
+        /// Profile name, converter name (pdftotext or tesseract), or folder.
+        name: String,
+        /// Base URL of the chat completions API, e.g. http://127.0.0.1:8000/v1.
+        #[arg(long, conflicts_with_all = ["path", "allow"])]
+        endpoint: Option<String>,
+        /// Model ID the endpoint lists under /models.
+        #[arg(long, conflicts_with_all = ["path", "allow"])]
+        model: Option<String>,
+        /// Name of the variable that holds the endpoint's API key, if it needs one.
+        #[arg(long, conflicts_with_all = ["path", "allow"])]
+        key_env: Option<String>,
+        /// Read the API key variable from this local dotenv file instead of the environment.
+        #[arg(long, conflicts_with_all = ["path", "allow"])]
+        env_file: Option<PathBuf>,
+        /// Allow this model to process private documents.
+        #[arg(long, conflicts_with_all = ["public", "path", "allow"])]
+        private: bool,
+        /// Stop this model from processing private documents.
+        #[arg(long, conflicts_with_all = ["path", "allow"])]
+        public: bool,
+        /// Absolute path to the converter executable.
+        #[arg(long, conflicts_with = "allow")]
+        path: Option<PathBuf>,
+        /// Powers agents may use on this folder when granted them at launch: content, annotate, env-names, prune, vision, apply, schedule, or none.
+        #[arg(long, value_delimiter = ',')]
+        allow: Option<Vec<String>>,
+    },
+    /// Remove a model profile, converter or folder allowance.
+    Remove {
+        name: String,
+        /// Remove without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Report configuration problems; exits 1 on findings.
+    Check { name: Option<String> },
+    /// Edit the configuration file in $VISUAL or $EDITOR.
+    Edit,
+}
+
+#[derive(Subcommand)]
+enum FolderAction {
+    /// Mark a folder and its descendants private.
+    Private {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Remove a folder's private marker; you type the folder's name to confirm.
+    Public {
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnnotationAction {
+    /// Save a revision-bound annotation supplied as JSON on stdin.
+    Set {
+        #[command(flatten)]
+        target: Target,
+        file_id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobAction {
+    /// Schedule metadata-only scans at a fixed minute interval.
+    Add {
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         minutes: u32,
     },
     /// List scheduled scans and their most recent run.
-    Jobs,
+    List {
+        #[command(flatten)]
+        target: Target,
+    },
     /// Remove a scheduled scan.
-    Uninstall { id: String },
-    /// Execute an installed job.
-    RunJob { id: String },
-    /// Follow events in an interactive terminal.
-    View,
-    /// Serve inventory tools over local MCP stdio.
-    Mcp {
-        /// Enable the tool that returns dotenv variable names.
-        #[arg(long)]
-        allow_env_names: bool,
-        /// Expose model-readable file extracts and annotation writes.
-        #[arg(long)]
-        allow_content: bool,
-        /// Allow explicit JPEG samples in MCP content results.
-        #[arg(long, requires = "allow_content")]
-        allow_vision: bool,
-        /// Let the MCP process apply reviewed move plans.
-        #[arg(long)]
-        allow_apply: bool,
-        /// Let the MCP process install or remove scheduled jobs.
-        #[arg(long)]
-        allow_schedule: bool,
+    Remove {
+        #[command(flatten)]
+        target: Target,
+        job_id: String,
+    },
+    /// Execute a scheduled scan now; the operating system's scheduler calls this.
+    Run {
+        #[command(flatten)]
+        target: Target,
+        job_id: String,
     },
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-    if matches!(args.command, Command::View)
+impl Command {
+    /// The folder named on the command line, if the command takes one.
+    fn target(&self) -> Option<&Target> {
+        match self {
+            Command::Status { target }
+            | Command::Search { target, .. }
+            | Command::Prune { target, .. }
+            | Command::Check { target }
+            | Command::StartIndex { target, .. }
+            | Command::Annotate { target, .. }
+            | Command::Index { target, .. }
+            | Command::RunIndex { target, .. }
+            | Command::RunStatus { target, .. }
+            | Command::Files { target, .. }
+            | Command::History { target, .. }
+            | Command::EnvNames { target, .. }
+            | Command::Plans { target, .. }
+            | Command::Plan { target, .. }
+            | Command::ShowPlan { target, .. }
+            | Command::Apply { target, .. }
+            | Command::Undo { target, .. }
+            | Command::Read { target, .. }
+            | Command::StandardizeTags { target, .. }
+            | Command::Install { target, .. }
+            | Command::View { target }
+            | Command::Mcp { target, .. }
+            | Command::Folder {
+                action: FolderAction::Private { target } | FolderAction::Public { target },
+            }
+            | Command::Annotation {
+                action: AnnotationAction::Set { target, .. },
+            }
+            | Command::Job {
+                action:
+                    JobAction::Add { target, .. }
+                    | JobAction::List { target }
+                    | JobAction::Remove { target, .. }
+                    | JobAction::Run { target, .. },
+            } => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// The command line, where a command's folder may be left out before its
+/// other positionals (with `--root`, or for `summarize FILE`).
+/// Commands as a person types them, `noun verb` mirroring the MCP tool
+/// `verb_noun` (convention A8): the internal command each one runs, its
+/// group and verb, and the name earlier versions used.
+const RENAMED: &[(&str, &str, &str, &str)] = &[
+    ("internal-start-index", "index", "start", "start-index"),
+    ("internal-run-status", "run", "show", "run-status"),
+    ("internal-files", "file", "list", "files"),
+    ("internal-read", "file", "read", "read"),
+    ("internal-summarize", "file", "summarize", "summarize"),
+    ("internal-tag", "file", "tag", "tag"),
+    ("internal-classify", "file", "classify", "classify"),
+    ("internal-annotate", "file", "annotate", "annotate"),
+    ("internal-history", "event", "list", "history"),
+    ("internal-save-task", "task", "submit", "save-task"),
+    ("internal-task-list", "task", "list", ""),
+    ("internal-task-show", "task", "show", ""),
+    (
+        "internal-standardize-tags",
+        "tag",
+        "standardize",
+        "standardize-tags",
+    ),
+    ("internal-models", "model", "list", "models"),
+    ("internal-schemes", "scheme", "list", "schemes"),
+    ("internal-plans", "plan", "list", "plans"),
+    ("internal-show-plan", "plan", "show", "show-plan"),
+    ("internal-apply", "plan", "apply", "apply"),
+    ("internal-plan", "organization", "plan", "plan"),
+    ("internal-undo", "plan", "revert", "undo"),
+];
+
+fn group_about(group: &str) -> &'static str {
+    match group {
+        "index" => "Index the folder now, or start a background scan",
+        "run" => "Follow an inventory run",
+        "file" => "List, read and annotate indexed files",
+        "event" => "Read the ledger of scan and change events",
+        "task" => "List and show model tasks, and return a caller's result",
+        "tag" => "Standardize freeform tags",
+        "model" => "List model profiles",
+        "scheme" => "List organization schemes",
+        "plan" => "List, inspect, apply and revert organization plans",
+        "organization" => "Plan an organization of the folder",
+        _ => "",
+    }
+}
+
+/// The command tree as derived, with every command under its internal name.
+fn flat_cli() -> clap::Command {
+    fn relax(command: clap::Command) -> clap::Command {
+        command
+            .allow_missing_positional(true)
+            .mut_subcommands(relax)
+    }
+    Args::command().mut_subcommands(relax)
+}
+
+/// The command tree a person sees: internal commands hidden, each shown in
+/// its `noun verb` group.
+fn cli() -> clap::Command {
+    let mut root = flat_cli();
+    for (internal, group, verb, _) in RENAMED {
+        let Some(command) = root.find_subcommand(internal).cloned() else {
+            continue;
+        };
+        let command = command.name(*verb).hide(false);
+        root = root.mut_subcommand(internal, |command| command.hide(true));
+        root = if root.find_subcommand(group).is_some() {
+            // `index` is a command and also holds `index start`.
+            root.mut_subcommand(group, |existing| {
+                existing
+                    .args_conflicts_with_subcommands(true)
+                    .subcommand(command)
+            })
+        } else {
+            root.subcommand(
+                clap::Command::new(*group)
+                    .about(group_about(group))
+                    .subcommand_required(true)
+                    .subcommand(command),
+            )
+        };
+    }
+    root
+}
+
+/// Rewrite `noun verb` as the internal command the derive parses.
+fn internal_words(words: &[std::ffi::OsString], path: &str) -> Option<Vec<std::ffi::OsString>> {
+    let (internal, group, verb, _) = RENAMED
+        .iter()
+        .find(|(_, group, verb, _)| path == format!("{group} {verb}"))?;
+    let positions: Vec<usize> = {
+        let mut positions = Vec::new();
+        let mut index = 1;
+        while index < words.len() && positions.len() < 2 {
+            let text = words[index].to_string_lossy();
+            if ["--db", "--root", "--adapters"].contains(&text.as_ref()) {
+                index += 2;
+                continue;
+            }
+            if !text.starts_with('-') {
+                positions.push(index);
+            }
+            index += 1;
+        }
+        positions
+    };
+    let [first, second] = positions[..] else {
+        return None;
+    };
+    if words[first] != **group || words[second] != **verb {
+        return None;
+    }
+    let mut words = words.to_vec();
+    words.remove(second);
+    words[first] = (*internal).into();
+    Some(words)
+}
+
+/// Every subcommand name, so the old `filepnt DIR COMMAND` order can be recognised.
+fn is_command(word: &std::ffi::OsStr) -> bool {
+    word == "help" || cli().get_subcommands().any(|c| c.get_name() == word)
+}
+
+/// Accept `filepnt DIR` as the viewer (convention 3.2) and explain the old
+/// `filepnt DIR COMMAND` order instead of misreading it.
+fn normalized_arguments() -> Vec<std::ffi::OsString> {
+    let mut arguments: Vec<std::ffi::OsString> = env::args_os().collect();
+    let mut index = 1;
+    while let Some(word) = arguments.get(index) {
+        let text = word.to_string_lossy();
+        if ["--db", "--root", "--adapters"].contains(&text.as_ref()) {
+            index += 2;
+        } else if text.starts_with('-') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(first) = arguments.get(index).cloned() else {
+        return arguments;
+    };
+    if let Some((_, group, verb, old)) = RENAMED
+        .iter()
+        .find(|(_, _, _, old)| first == *old && !is_command(&first))
+    {
+        cli()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                format!("`filepnt {old}` is now `filepnt {group} {verb}`"),
+            )
+            .exit()
+    }
+    if first == "save-standardized-tags" {
+        cli()
+            .error(
+                ErrorKind::InvalidSubcommand,
+                "`filepnt save-standardized-tags` is now `filepnt task submit DIRECTORY --task standardize_tags`",
+            )
+            .exit()
+    }
+    if is_command(&first) {
+        return arguments;
+    }
+    let rest: Vec<String> = arguments[index + 1..]
+        .iter()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let directory = first.to_string_lossy();
+    let hint = if let Some(command) = rest.first().filter(|word| is_command(word.as_ref())) {
+        format!("put the command first: filepnt {command} {directory} ...")
+    } else if rest
+        .iter()
+        .any(|word| word == "--private" || word == "--public")
+    {
+        let action = if rest.iter().any(|word| word == "--public") {
+            "public"
+        } else {
+            "private"
+        };
+        format!("use: filepnt folder {action} {directory}")
+    } else if rest.is_empty() {
+        arguments.insert(index, "view".into());
+        return arguments;
+    } else {
+        format!("unrecognized command {directory}; run filepnt --help")
+    };
+    cli().error(ErrorKind::InvalidSubcommand, hint).exit()
+}
+
+/// Root and optional file target for a command.
+fn command_scope(
+    root: Option<PathBuf>,
+    command: &Command,
+) -> Result<(PathBuf, Option<tasks::FileTarget>)> {
+    let file = match command {
+        // A tag mapping belongs to the folder, not to one file.
+        Command::SaveTask { file, task } if task == "standardize_tags" => {
+            ensure!(
+                file.file_id.is_none(),
+                "standardize_tags is for the whole folder; give the folder only"
+            );
+            let directory = file
+                .directory
+                .clone()
+                .or(root)
+                .context("name the folder to work on")?;
+            return Ok((directory, None));
+        }
+        Command::Summarize { file, .. }
+        | Command::Tag { file, .. }
+        | Command::Classify { file, .. }
+        | Command::SaveTask { file, .. } => file,
+        _ => {
+            let directory = command
+                .target()
+                .and_then(|target| target.directory.clone())
+                .or(root)
+                .context("name the folder to work on, e.g. filepnt status DIRECTORY")?;
+            return Ok((directory, None));
+        }
+    };
+    let (directory, path) = match (&file.directory, &file.file_id, root) {
+        (Some(directory), Some(id), _) => (Some(directory.clone()), id.clone()),
+        (Some(path), None, root) => (root, path.clone()),
+        (None, Some(id), root) => (root, id.clone()),
+        (None, None, _) => bail!("name a file path, or a directory and a file ID"),
+    };
+    if let Some(directory) = directory {
+        let id = path
+            .to_str()
+            .and_then(|id| id.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .context("use a file ID with a directory, or pass a file path directly to the task")?;
+        return Ok((directory, Some(tasks::FileTarget::Id(id))));
+    }
+    let metadata = fs::symlink_metadata(&path).context("inspect task file")?;
+    if !metadata.is_file() || policy::linked(&metadata) {
+        bail!("select a regular file");
+    }
+    let absolute = path.canonicalize().context("resolve task file")?;
+    let directory = absolute.parent().context("expected a file directory")?;
+    let filename = absolute.file_name().context("expected a file name")?;
+    Ok((
+        directory.to_owned(),
+        Some(tasks::FileTarget::Path(Path::new(filename).to_owned())),
+    ))
+}
+
+/// Client setup for `filepnt install` (convention 4): printed, never performed.
+fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_json::Value> {
+    let root = root.canonicalize().context("resolve the folder to serve")?;
+    let root = root
+        .to_str()
+        .context("the folder path must be UTF-8")?
+        .to_owned();
+    let mut command = vec!["filepnt".to_owned(), "mcp".to_owned(), root];
+    command.extend(powers.flags().into_iter().map(str::to_owned));
+    let granted = powers.flags();
+    let allowance = (!granted.is_empty()).then(|| {
+        format!(
+            "filepnt config set {} --allow {}",
+            config::folder_key(Path::new(&command[2])),
+            granted
+                .iter()
+                .map(|flag| flag.trim_start_matches("--allow-"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    });
+    let note = if granted.is_empty() {
+        "starts with no powers: the agent can read metadata and plan, but not read content or write; add --allow-* flags to `filepnt install` to grant them".to_owned()
+    } else {
+        format!(
+            "grants {}; drop a flag to withhold that power",
+            granted.join(", ")
+        )
+    };
+    Ok(match client {
+        "mcp-claude-code" => {
+            let mut args: Vec<String> = ["claude", "mcp", "add", "filepnt", "--"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            args.extend(command);
+            serde_json::json!({
+                "how": "run this to let Claude Code use filepnt on this folder",
+                "command": args,
+                "powers": note,
+                "allowance": allowance,
+            })
+        }
+        "mcp-opencode" => serde_json::json!({
+            "how": "merge into opencode.json",
+            "config": {"mcp": {"filepnt": {"type": "local", "command": command, "enabled": true}}},
+            "powers": note,
+            "allowance": allowance,
+        }),
+        other => bail!(
+            "install targets: {} (not `{other}`)",
+            INSTALL_TARGETS.join(", ")
+        ),
+    })
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("filepnt: {}", error_line(&error));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// One lower-case line from an error and its causes (convention §6.3).
+pub(crate) fn error_line(error: &anyhow::Error) -> String {
+    let line = error
+        .chain()
+        .map(|cause| cause.to_string().replace(['\n', '\r'], " "))
+        .collect::<Vec<_>>()
+        .join(": ");
+    let mut chars = line.chars();
+    match chars.next() {
+        // Keep acronyms and identifiers ("MCP", "IDX-004") as written.
+        Some(first) if !chars.clone().next().is_some_and(char::is_uppercase) => {
+            first.to_lowercase().chain(chars).collect()
+        }
+        _ => line,
+    }
+}
+
+/// The MCP tool a command path renders, if any.
+fn tool_for(path: &str) -> Option<&'static str> {
+    operations::OPERATIONS
+        .iter()
+        .find(|(_, command)| *command == path)
+        .map(|(tool, _)| *tool)
+}
+
+/// The arguments a person typed for the leaf command, named as MCP names
+/// them, for binding cursors to their query (A11).
+fn cli_query(matches: &clap::ArgMatches) -> std::collections::BTreeMap<String, String> {
+    let mut leaf = matches;
+    while let Some((_, sub)) = leaf.subcommand() {
+        leaf = sub;
+    }
+    let mut typed = serde_json::Map::new();
+    for id in leaf.ids() {
+        if leaf.value_source(id.as_str()) != Some(clap::parser::ValueSource::CommandLine) {
+            continue;
+        }
+        let Ok(Some(raw)) = leaf.try_get_raw(id.as_str()) else {
+            continue;
+        };
+        let values: Vec<String> = raw
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        typed.insert(
+            id.as_str().to_owned(),
+            serde_json::Value::String(values.join(",")),
+        );
+    }
+    paging::query(&serde_json::Value::Object(typed))
+}
+
+/// Parse the command line as a person wrote it, then as the derive reads it.
+/// An opaque `--cursor` is decoded against the command it is given to; the
+/// rest of the program sees a position.
+fn parse() -> Result<(clap::ArgMatches, clap::ArgMatches, bool)> {
+    let mut words = normalized_arguments();
+    let found = words.iter().enumerate().find_map(|(index, word)| {
+        let word = word.to_string_lossy();
+        if word == "--cursor" {
+            Some((index + 1, None))
+        } else {
+            word.strip_prefix("--cursor=")
+                .map(|value| (index, Some(value.to_owned())))
+        }
+    });
+    let mut had_cursor = false;
+    if let Some((index, inline)) = found
+        && let Some(cursor) = inline.or_else(|| {
+            words
+                .get(index)
+                .map(|word| word.to_string_lossy().into_owned())
+        })
+    {
+        let set = |words: &mut Vec<std::ffi::OsString>, value: String| {
+            words[index] = if words[index].to_string_lossy().starts_with("--cursor=") {
+                format!("--cursor={value}").into()
+            } else {
+                value.into()
+            };
+        };
+        set(&mut words, "0".into());
+        let first = cli().get_matches_from(words.clone());
+        let tool = tool_for(&command_path(&first)).context("this command takes no --cursor")?;
+        let after = paging::decode(tool, &cli_query(&first), &cursor)?;
+        set(&mut words, after.to_string());
+        had_cursor = true;
+    }
+    let shown = cli().get_matches_from(words.clone());
+    let internal = internal_words(&words, &command_path(&shown)).unwrap_or(words);
+    let derived = flat_cli().get_matches_from(internal);
+    Ok((shown, derived, had_cursor))
+}
+
+fn run() -> Result<()> {
+    let (matches, derived, had_cursor) = parse()?;
+    let args = Args::from_arg_matches(&derived).unwrap_or_else(|error| error.exit());
+    // The server changes nothing of the person's when it starts.
+    if matches!(args.command, Command::Mcp { .. }) {
+        folders::read_only();
+    }
+    let path = command_path(&matches);
+    let output = Output {
+        tool: tool_for(&path),
+        json: args.json,
+        query: cli_query(&matches),
+    };
+    let command = args.command;
+    let registry_result = match &command {
+        Command::Models => Some(models::list()?),
+        Command::Tools => {
+            // The tasks are part of the interface too (convention 13.1).
+            let mut listing = mcp::tools();
+            listing["tasks"] = tasks::list()["items"].clone();
+            Some(listing)
+        }
+        Command::Schemes => Some(organize::schemes()),
+        Command::TaskList => Some(tasks::list()),
+        Command::TaskShow { task } => Some(tasks::show(task)?),
+        Command::Folder {
+            action: FolderAction::Private { target },
+        } => Some(policy::mark_private(
+            &target
+                .directory
+                .clone()
+                .or(args.root.clone())
+                .context("name the folder to mark private")?,
+        )?),
+        Command::Install {
+            client,
+            target,
+            powers,
+        } => Some(install_snippet(
+            client,
+            &target
+                .directory
+                .clone()
+                .or(args.root.clone())
+                .context("name the folder the MCP server should serve")?,
+            *powers,
+        )?),
+        Command::Config {
+            action: Some(ConfigAction::Check { name }),
+            ..
+        } => {
+            let findings = config::findings(name.as_deref())?;
+            let found = !findings.is_empty();
+            output.emit(serde_json::json!({ "findings": findings }))?;
+            if found {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Command::Config {
+            action,
+            model,
+            endpoint,
+            model_id,
+            api_key_env,
+            env_file,
+            private,
+            public,
+        } => Some(match action {
+            Some(ConfigAction::Path) => config::show_path()?,
+            Some(ConfigAction::List) => config::list()?,
+            Some(ConfigAction::Show { name }) => config::show(name)?,
+            Some(ConfigAction::Remove { name, yes }) => config::remove(name, *yes)?,
+            Some(ConfigAction::Edit) => config::edit()?,
+            Some(ConfigAction::Check { .. }) => unreachable!("handled above"),
+            Some(ConfigAction::Set {
+                name,
+                endpoint,
+                model,
+                key_env,
+                env_file,
+                private,
+                public,
+                path,
+                allow,
+            }) => {
+                if let Some(allow) = allow {
+                    config::set_folder(Path::new(name), allow)?
+                } else if let Some(path) = path {
+                    config::set_converter(name, path)?
+                } else {
+                    config::set_model(
+                        name,
+                        config::ModelSettings {
+                            endpoint: endpoint.as_deref(),
+                            model_id: model.as_deref(),
+                            key_env: key_env.as_deref(),
+                            env_file: env_file.as_deref(),
+                            private: (*private || *public).then_some(*private),
+                        },
+                    )?
+                }
+            }
+            None => {
+                let name = model
+                    .as_deref()
+                    .context("name a config command; see filepnt config --help")?;
+                eprintln!(
+                    "filepnt: note: `config --model NAME` is the older form of `config set NAME --model ID --key-env VAR`"
+                );
+                config::set_model(
+                    name,
+                    config::ModelSettings {
+                        endpoint: endpoint.as_deref(),
+                        model_id: model_id.as_deref(),
+                        key_env: api_key_env.as_deref(),
+                        env_file: env_file.as_deref(),
+                        private: (*private || *public).then_some(*private),
+                    },
+                )?
+            }
+        }),
+        _ => None,
+    };
+    if let Some(result) = registry_result {
+        return output.emit(result);
+    }
+    let (root, file_target) = command_scope(args.root, &command)?;
+    if matches!(command, Command::View { .. })
         && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
     {
         bail!("view requires an interactive terminal");
     }
-    let mut inventory = inventory::Inventory::open(&args.db, &args.root)?;
+    let db = match args.db {
+        Some(path) => path,
+        None => folders::data_dir()?.join("inventory.sqlite3"),
+    };
+    let mut inventory = inventory::Inventory::open(&db, &root)?;
+    let private_root = policy::private_root(inventory.root())?;
     if let Some(path) = &args.adapters {
+        policy::check_config_path(path)?;
         inventory.adapters = content::load_adapters(path)?;
     }
-    let result = match args.command {
-        Command::Index => inventory.scan("cli")?,
-        Command::RunIndex { id } => inventory.run_index(id)?,
-        Command::RunStatus { id } => inventory.run_status(id)?,
-        Command::Files { after, limit } => inventory.files(after, limit)?,
-        Command::History { limit } => inventory.history(limit)?,
-        Command::EnvNames { path } => policy::env_names(inventory.root(), &path)?,
-        Command::Schemes => organize::schemes(),
-        Command::Plans => inventory.plans(50)?,
-        Command::Plan { scheme, order } => inventory.plan(&scheme, order.as_deref(), "cli")?,
-        Command::ShowPlan { id, after } => inventory.show_plan(id, after)?,
-        Command::Apply { id } => inventory.apply(id, "cli")?,
-        Command::Undo { id } => inventory.undo(id, "cli")?,
+    let result = match command {
+        Command::Models
+        | Command::Tools
+        | Command::Schemes
+        | Command::TaskList
+        | Command::TaskShow { .. }
+        | Command::Install { .. }
+        | Command::Folder {
+            action: FolderAction::Private { .. },
+        }
+        | Command::Config { .. } => {
+            unreachable!("registry commands run without an inventory")
+        }
+        Command::Folder {
+            action: FolderAction::Public { .. },
+        } => annotations::make_public(&inventory)?,
+        Command::Index { recursive, .. } => inventory.scan_with_scope("cli", recursive)?,
+        Command::RunIndex { run_id, .. } => inventory.run_index(run_id)?,
+        Command::RunStatus { run_id, .. } => inventory.run_status(run_id)?,
+        Command::Files {
+            after,
+            limit,
+            fields,
+            ..
+        } => inventory.files(after, limit, fields.as_deref())?,
+        Command::Status { .. } => inventory.status()?,
+        Command::Search { filters, .. } => inventory.search(&filters)?,
+        Command::Prune {
+            keep_days,
+            vacuum,
+            yes,
+            ..
+        } => {
+            if !yes {
+                bail!("prune deletes history and cannot be undone; add --yes to confirm");
+            }
+            inventory.prune(keep_days, vacuum)?
+        }
+        Command::Check { .. } => {
+            let report = inventory.check()?;
+            let found = report["findings"]
+                .as_array()
+                .is_some_and(|findings| !findings.is_empty());
+            output.emit(report)?;
+            if found {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Command::StartIndex { recursive, .. } => inventory.start_index("cli", recursive)?,
+        Command::Annotate { batch, .. } => tasks::run_batch(&mut inventory, batch, "cli")?,
+        Command::History { after, limit, .. } => inventory.history(after, limit)?,
+        Command::EnvNames { path, .. } => policy::env_names(inventory.root(), &path)?,
+        Command::Plans { after, limit, .. } => inventory.plans(after, limit)?,
+        Command::Plan { scheme, order, .. } => inventory.plan(&scheme, order.as_deref(), "cli")?,
+        Command::ShowPlan {
+            plan_id,
+            after,
+            limit,
+            ..
+        } => inventory.show_plan_page(plan_id, after, limit)?,
+        Command::Apply { plan_id, .. } => inventory.apply(plan_id, "cli")?,
+        Command::Undo { plan_id, .. } => inventory.undo(plan_id, "cli")?,
         Command::Read {
             file_id,
             offset,
+            after,
             limit,
             image,
-        } => inventory.read_file(file_id, offset, limit, image)?,
-        Command::Annotate { file_id } => {
-            let mut input = Vec::new();
-            std::io::stdin()
-                .take(64 * 1024 + 1)
-                .read_to_end(&mut input)?;
-            if input.len() > 64 * 1024 {
-                bail!("annotation JSON exceeds size limit");
-            }
-            inventory.annotate_file(file_id, serde_json::from_slice(&input)?, "cli")?
+            ..
+        } => inventory.read_file(file_id, after.unwrap_or(offset), limit, image)?,
+        Command::Annotation {
+            action: AnnotationAction::Set { file_id, .. },
+        } => inventory.annotate_file(file_id, read_json()?, "cli")?,
+        Command::Summarize { options, .. } => tasks::run(
+            &mut inventory,
+            file_target.context("select a task file")?,
+            tasks::Tasks::one(tasks::Task::Summarize),
+            options,
+            "cli",
+        )?,
+        Command::Tag { options, .. } => tasks::run(
+            &mut inventory,
+            file_target.context("select a task file")?,
+            tasks::Tasks::one(tasks::Task::Tag),
+            options,
+            "cli",
+        )?,
+        Command::Classify { options, .. } => tasks::run(
+            &mut inventory,
+            file_target.context("select a task file")?,
+            tasks::Tasks::one(tasks::Task::Classify),
+            options,
+            "cli",
+        )?,
+        Command::SaveTask { task, .. } if task == "standardize_tags" => {
+            standardize::submit(&inventory, read_json()?, "cli")?
         }
-        Command::Install { minutes } => inventory.install(minutes, "cli")?,
-        Command::Jobs => inventory.jobs()?,
-        Command::Uninstall { id } => inventory.uninstall(&id, "cli")?,
-        Command::RunJob { id } => inventory.run_job(&id)?,
-        Command::View => return viewer::run(&inventory),
+        Command::SaveTask { task, .. } => {
+            let id = file_target
+                .context("select a task file")?
+                .resolve(&inventory)?;
+            tasks::submit(&inventory, id, task.parse()?, read_json()?, "cli")?
+        }
+        Command::StandardizeTags {
+            model,
+            budget_tokens,
+            ..
+        } => standardize::run(&inventory, &model, budget_tokens, "cli")?,
+        Command::Job { action } => match action {
+            JobAction::Add { minutes, .. } => inventory.install(minutes, "cli")?,
+            JobAction::List { .. } => inventory.jobs()?,
+            JobAction::Remove { job_id, .. } => inventory.uninstall(&job_id, "cli")?,
+            JobAction::Run { job_id, .. } => inventory.run_job(&job_id)?,
+        },
+        Command::RunJob { job_id } => inventory.run_job(&job_id)?,
+        Command::View { .. } => return tui::run(&inventory),
         Command::Mcp {
-            allow_env_names,
-            allow_content,
-            allow_vision,
-            allow_apply,
-            allow_schedule,
+            powers:
+                powers @ Powers {
+                    allow_env_names,
+                    allow_content,
+                    allow_annotate,
+                    allow_prune,
+                    allow_vision,
+                    allow_apply,
+                    allow_schedule,
+                },
+            ..
         } => {
+            // A grant is never silently dropped (convention 8.5): no power opens a private folder.
+            if let Some(private) = &private_root
+                && (allow_content || allow_env_names)
+            {
+                bail!(
+                    "{} is private, so --allow-content and --allow-env-names cannot apply; start the server without them",
+                    private.display()
+                );
+            }
+            // The per-user half of every grant (convention 8.3).
+            let granted: Vec<&str> = powers
+                .flags()
+                .into_iter()
+                .map(|flag| flag.trim_start_matches("--allow-"))
+                .collect();
+            let (missing, file) = config::missing_allowances(inventory.root(), &granted)?;
+            if !missing.is_empty() {
+                let folder = config::folder_key(inventory.root());
+                let why = if config::trusted()? {
+                    String::new()
+                } else {
+                    " without FILEPNT_HOME, which relocates files but is never read for allowances"
+                        .to_owned()
+                };
+                bail!(
+                    "{} granted at launch, but {folder} does not allow {} in {}; run `filepnt config set {folder} --allow {}` in a terminal{why}",
+                    missing
+                        .iter()
+                        .map(|power| format!("--allow-{power}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    missing.join(", "),
+                    file.display(),
+                    missing.join(",")
+                );
+            }
             return mcp::serve(
                 &mut inventory,
                 mcp::Permissions {
                     env_names: allow_env_names,
                     content: allow_content,
+                    annotate: allow_annotate,
+                    prune: allow_prune,
                     vision: allow_vision,
                     apply: allow_apply,
                     schedule: allow_schedule,
@@ -184,6 +1294,186 @@ fn main() -> Result<()> {
             );
         }
     };
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    // Work that failed for some items failed (convention 6.4); the rest is
+    // still printed so it can be resumed.
+    if let Some(tool) = output.tool {
+        paging::check_page(tool, had_cursor, &result)?;
+    }
+    let failed = result["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["status"] == "failed"));
+    output.emit(result)?;
+    if failed {
+        eprintln!("filepnt: some items failed; their errors are in the results");
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// The words naming the command, such as `job add`.
+fn command_path(matches: &clap::ArgMatches) -> String {
+    let mut words = Vec::new();
+    let mut current = matches;
+    while let Some((name, inner)) = current.subcommand() {
+        words.push(name.to_owned());
+        current = inner;
+    }
+    words.join(" ")
+}
+
+/// How a result reaches stdout (convention 6.1).
+struct Output {
+    /// The MCP tool this command renders, if any.
+    tool: Option<&'static str>,
+    json: bool,
+    /// The arguments that pick the rows, which the next cursor is bound to.
+    query: std::collections::BTreeMap<String, String>,
+}
+
+impl Output {
+    fn emit(&self, result: serde_json::Value) -> Result<()> {
+        // The person holds every power; only agent-only redactions are skipped.
+        let result = match self.tool {
+            Some(tool) => mcp::shape(tool, result, true, false, &self.query),
+            None => result,
+        };
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            print!("{}", text::render(&result));
+        }
+        Ok(())
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>() -> Result<T> {
+    const MAX_INPUT: u64 = 64 * 1024;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut input)?;
+    if input.len() as u64 > MAX_INPUT {
+        bail!("JSON input exceeds size limit");
+    }
+    Ok(serde_json::from_slice(&input)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Parameter names that still differ between the CLI and MCP; this list must only shrink.
+    const KNOWN_DIFFERENCES: &[&str] = &[];
+
+    /// Pairs the convention defines: `--yes` is `confirm: true` (8.7), and a
+    /// CLI command reads an MCP object argument as JSON on stdin.
+    const FACE_PAIRS: &[&str] = &[
+        "prune: mcp confirm",
+        "prune: cli yes",
+        "submit_task: mcp model",
+        "submit_task: mcp result",
+        "submit_task: mcp revision",
+        "set_annotation: mcp annotation",
+    ];
+
+    fn cli_arguments(command: &clap::Command) -> BTreeSet<String> {
+        command
+            .get_arguments()
+            .filter(|arg| !arg.is_global_set())
+            .map(|arg| arg.get_id().to_string())
+            // The folder is the target on the CLI and fixed at server start on MCP.
+            .filter(|id| !["help", "version", "directory"].contains(&id.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn cli_and_mcp_render_one_operation_table() {
+        let manifest = mcp::tools();
+        let tools: BTreeSet<&str> = manifest["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let table: BTreeSet<&str> = operations::OPERATIONS
+            .iter()
+            .map(|(tool, _)| *tool)
+            .collect();
+        assert_eq!(tools, table, "MCP tools and the operation table differ");
+
+        let cli = cli();
+        let mut commands = BTreeSet::new();
+        // Internal names are hidden; a command that also holds verbs, like
+        // `index` and `index start`, is a command too when it takes a folder.
+        for command in cli
+            .get_subcommands()
+            .filter(|command| !command.get_name().starts_with("internal-"))
+        {
+            let mut nested = command.get_subcommands().peekable();
+            if nested.peek().is_none()
+                || command
+                    .get_arguments()
+                    .any(|argument| argument.get_id() == "directory")
+            {
+                commands.insert(command.get_name().to_owned());
+            }
+            for leaf in nested {
+                commands.insert(format!("{} {}", command.get_name(), leaf.get_name()));
+            }
+        }
+        let covered: BTreeSet<String> = operations::OPERATIONS
+            .iter()
+            .map(|(_, command)| *command)
+            .chain(operations::PERSON_ONLY.iter().map(|(command, _)| *command))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            commands, covered,
+            "CLI commands and the operation table differ"
+        );
+
+        let mut differences = Vec::new();
+        for tool in manifest["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let command = operations::cli_command(name)
+                .unwrap()
+                .split(' ')
+                .try_fold(&cli, |parent, word| parent.find_subcommand(word))
+                .unwrap();
+            assert!(command.get_about().is_some(), "{name} has no --help text");
+            let cli_args = cli_arguments(command);
+            let mcp_args: BTreeSet<String> = tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for missing in mcp_args.difference(&cli_args) {
+                differences.push(format!("{name}: mcp {missing}"));
+            }
+            for missing in cli_args.difference(&mcp_args) {
+                differences.push(format!("{name}: cli {missing}"));
+            }
+        }
+        let unexpected: Vec<&String> = differences
+            .iter()
+            .filter(|difference| {
+                !KNOWN_DIFFERENCES.contains(&difference.as_str())
+                    && !FACE_PAIRS.contains(&difference.as_str())
+            })
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "new CLI/MCP differences: {unexpected:#?}"
+        );
+        let stale: Vec<&&str> = KNOWN_DIFFERENCES
+            .iter()
+            .filter(|known| !differences.iter().any(|difference| difference == *known))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "fixed differences to remove from the list: {stale:?}"
+        );
+    }
 }

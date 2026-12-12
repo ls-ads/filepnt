@@ -45,11 +45,12 @@ CREATE TABLE IF NOT EXISTS moves (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS moves_plan_status ON moves(plan, status);
-CREATE TABLE IF NOT EXISTS annotations (
-    file INTEGER PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS extract_cache (
     revision TEXT NOT NULL,
-    data TEXT NOT NULL,
-    recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    extractor TEXT NOT NULL,
+    text TEXT NOT NULL,
+    used INTEGER NOT NULL,
+    PRIMARY KEY (revision, extractor)
 );
 CREATE TABLE IF NOT EXISTS detected_sensitive (
     root BLOB NOT NULL,
@@ -64,13 +65,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_run INTEGER,
     last_finished INTEGER
 );
-CREATE TABLE IF NOT EXISTS job_files (
-    job TEXT NOT NULL,
-    native_path BLOB NOT NULL,
-    path TEXT NOT NULL,
-    metadata TEXT NOT NULL,
-    PRIMARY KEY (job,native_path)
-) WITHOUT ROWID;
 
 CREATE TEMP TABLE pending (
     native_path BLOB PRIMARY KEY,

@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     fs::Metadata,
     io::{self, BufRead, BufReader, Read},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -26,47 +26,165 @@ pub fn linked(metadata: &Metadata) -> bool {
     metadata.is_symlink()
 }
 
+pub(crate) const PRIVATE_DIR: &str = ".filepnt-private";
+
+pub(crate) fn private_storage(path: &Path) -> bool {
+    path.ancestors().any(|part| name(part) == PRIVATE_DIR)
+}
+
+pub(crate) fn mark_private(root: &Path) -> Result<serde_json::Value> {
+    let root = root.canonicalize().context("resolve folder to mark")?;
+    if !root.is_dir() || private_storage(&root) {
+        bail!("select an existing directory outside private result storage");
+    }
+    let marker = root.join(PRIVATE_DIR);
+    match std::fs::create_dir(&marker) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err).context("create private marker"),
+    }
+    let metadata = std::fs::symlink_metadata(&marker).context("inspect private marker")?;
+    if !metadata.is_dir() || linked(&metadata) {
+        bail!("private marker must be a regular directory");
+    }
+    Ok(serde_json::json!({"status":"private"}))
+}
+
+/// Whether `directory` itself holds a private marker.
+pub(crate) fn has_marker(directory: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(directory.join(PRIVATE_DIR)) {
+        Ok(metadata) if metadata.is_dir() && !linked(&metadata) => Ok(true),
+        Ok(_) => bail!("private marker must be a regular directory"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).context("inspect private marker"),
+    }
+}
+
+pub(crate) fn private_root(directory: &Path) -> Result<Option<PathBuf>> {
+    for ancestor in directory.ancestors() {
+        if has_marker(ancestor)? {
+            return Ok(Some(ancestor.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Ask the person at the keyboard to confirm a change that widens what can
+/// read private documents. Agents and harnesses have no terminal, so they
+/// cannot grant this themselves.
+pub(crate) fn confirm(action: &str, expected: &str) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        bail!("{action} must be confirmed in an interactive terminal; run this command yourself");
+    }
+    eprint!("{action}\nType {expected} to confirm: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if answer.trim() != expected {
+        bail!("not confirmed");
+    }
+    Ok(())
+}
+
+pub(crate) fn check_config_path(path: &Path) -> Result<()> {
+    let path = path.canonicalize().context("resolve configuration path")?;
+    let parent = path.parent().context("expected a configuration file")?;
+    if private_storage(&path) || private_root(parent)?.is_some() {
+        bail!("private documents cannot be used as configuration files");
+    }
+    Ok(())
+}
+
 pub fn excluded(path: &Path, metadata: &Metadata) -> bool {
     linked(metadata)
         || name(path) == ".git"
+        || name(path) == PRIVATE_DIR
         || (metadata.is_dir() && (excluded_directory(path) || path.join("pyvenv.cfg").is_file()))
 }
 
+/// Directories that only ever hold tool output or environments.
+const TOOL_DIRECTORIES: &[&str] = &[
+    ".venv",
+    "venv",
+    "virtualenv",
+    ".tox",
+    ".nox",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "bower_components",
+    ".pnpm-store",
+    ".next",
+    ".nuxt",
+    ".gradle",
+    ".dart_tool",
+    ".pub-cache",
+    ".build",
+    ".bundle",
+    ".git",
+];
+
+/// Common names that are build output inside a project but can be ordinary
+/// folders elsewhere (a "Build" folder of photos, say).
+const OUTPUT_DIRECTORIES: &[&str] = &[
+    "target", "dist", "build", "obj", "vendor", "pods", "carthage",
+];
+
+/// Files that mark the folder beside an output directory as a project.
+const PROJECT_MARKERS: &[&str] = &[
+    "cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "go.mod",
+    "composer.json",
+    "gemfile",
+    "podfile",
+    "cartfile",
+    "makefile",
+    "cmakelists.txt",
+    "package.swift",
+    "meson.build",
+];
+
+const PROJECT_EXTENSIONS: &[&str] = &[".csproj", ".fsproj", ".vbproj", ".vcxproj", ".sln"];
+
 fn excluded_directory(path: &Path) -> bool {
-    matches!(
-        name(path).as_str(),
-        ".venv"
-            | "venv"
-            | "virtualenv"
-            | ".tox"
-            | ".nox"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".mypy_cache"
-            | ".ruff_cache"
-            | "node_modules"
-            | "bower_components"
-            | ".pnpm-store"
-            | ".next"
-            | ".nuxt"
-            | "target"
-            | ".gradle"
-            | ".dart_tool"
-            | ".pub-cache"
-            | ".build"
-            | "dist"
-            | "build"
-            | "obj"
-            | ".bundle"
-            | "pods"
-            | "carthage"
-            | "vendor"
-            | ".git"
-    )
+    let name = name(path);
+    TOOL_DIRECTORIES.contains(&name.as_str())
+        || (OUTPUT_DIRECTORIES.contains(&name.as_str()) && in_project(path))
+}
+
+/// Whether a directory sits beside a project marker or inside a Git checkout.
+fn in_project(directory: &Path) -> bool {
+    let Some(parent) = directory.parent() else {
+        return false;
+    };
+    let marked = std::fs::read_dir(parent).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            PROJECT_MARKERS.contains(&file.as_str())
+                || PROJECT_EXTENSIONS
+                    .iter()
+                    .any(|suffix| file.ends_with(suffix))
+        })
+    });
+    marked
+        || parent
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").exists())
 }
 
 pub fn target_excluded(root: &Path, target: &Path) -> Result<bool> {
-    if name(target) == ".git" || sensitivity(target).is_some() {
+    if name(target) == ".git" || sensitivity(target).is_some() || private_storage(target) {
         return Ok(true);
     }
     let mut rules = inherited_rules(root)?;
@@ -149,9 +267,25 @@ pub fn sensitivity(path: &Path) -> Option<&'static str> {
             | "id_dsa"
             | "id_ecdsa"
             | "id_ed25519"
-    ) || [".key", ".pem", ".pfx", ".p12", ".kdbx", ".keystore", ".jks"]
-        .iter()
-        .any(|suffix| filename.ends_with(suffix))
+            | ".htpasswd"
+            | "wallet.dat"
+    ) || [
+        ".key",
+        ".pem",
+        ".pfx",
+        ".p12",
+        ".p8",
+        ".ppk",
+        ".ovpn",
+        ".kdbx",
+        ".keystore",
+        ".jks",
+        ".tfstate",
+        ".tfstate.backup",
+    ]
+    .iter()
+    .any(|suffix| filename.ends_with(suffix))
+        || (filename.starts_with("service-account") && filename.ends_with(".json"))
         || path.components().any(|part| {
             [".ssh", ".aws", ".gnupg", ".kube"]
                 .iter()
@@ -219,6 +353,9 @@ pub fn env_names(root: &Path, path: &Path) -> Result<serde_json::Value> {
     }
     let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
     let parent = path.parent().context("expected a file path")?;
+    if private_storage(path) || private_root(&root.join(parent))?.is_some() {
+        bail!("private paths cannot be inspected through env-names");
+    }
     for part in parent.components() {
         dir = dir
             .open_dir_nofollow(Path::new(part.as_os_str()))

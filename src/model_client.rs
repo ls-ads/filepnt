@@ -1,0 +1,177 @@
+//! Loopback client for registered model profiles. Filepnt only sends its
+//! predefined task prompts through this client; there is no freeform prompt path.
+
+use std::{env, fs, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+
+use crate::{models::Profile, policy};
+
+const MAX_REQUEST_BYTES: usize = 32_000;
+
+pub(crate) struct ModelClient {
+    endpoint: String,
+    model_id: String,
+    auth: Option<String>,
+    http: ureq::Agent,
+    /// Tokens this client has used, as the endpoint reports them.
+    used: std::cell::Cell<u64>,
+}
+
+impl ModelClient {
+    pub(crate) fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Tokens used so far: the endpoint's `usage.total_tokens`, or about four
+    /// characters a token when it reports none. Filepnt cannot price them
+    /// (IFACE-015); `--budget-tokens` bounds them.
+    pub(crate) fn tokens_used(&self) -> u64 {
+        self.used.get()
+    }
+
+    pub(crate) fn complete_json(
+        &self,
+        prompt: &str,
+        context: &Value,
+        max_tokens: u32,
+    ) -> Result<Value> {
+        let response = self.complete(&json!({
+            "model":self.model_id,"stream":false,"temperature":0,"max_tokens":max_tokens,"reasoning_effort":"off",
+            "messages":[{"role":"system","content":prompt},{"role":"user","content":context.to_string()}]
+        }))?;
+        let reported = response["usage"]["total_tokens"].as_u64();
+        let estimated = || {
+            let sent = prompt.len() + context.to_string().len();
+            let received = response["choices"][0]["message"]["content"]
+                .as_str()
+                .map_or(0, str::len);
+            ((sent + received) / 4) as u64
+        };
+        self.used
+            .set(self.used.get() + reported.unwrap_or_else(estimated));
+        let choice = &response["choices"][0];
+        ensure!(
+            choice["finish_reason"] != "length",
+            "model task result exceeded the output limit"
+        );
+        let output = choice["message"]["content"]
+            .as_str()
+            .context("model returned no task result")?;
+        serde_json::from_str(output.trim())
+            .map_err(|_| anyhow::anyhow!("model returned an invalid JSON task result"))
+    }
+
+    pub(crate) fn connect(profile: &Profile) -> Result<Self> {
+        let auth = api_key(profile)?.map(|key| format!("Bearer {key}"));
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build()
+            .into();
+        let client = Self {
+            endpoint: profile.endpoint.clone(),
+            model_id: profile.model_id.clone(),
+            auth,
+            http,
+            used: std::cell::Cell::new(0),
+        };
+        let mut request = client.http.get(format!("{}/models", client.endpoint));
+        if let Some(auth) = &client.auth {
+            request = request.header("Authorization", auth);
+        }
+        let models = receive(request.call())?;
+        ensure!(
+            models["data"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|entry| entry["id"] == client.model_id)),
+            "model endpoint for profile {} does not list its model ID",
+            profile.name
+        );
+        Ok(client)
+    }
+
+    fn complete(&self, request: &Value) -> Result<Value> {
+        let body = serde_json::to_vec(request)?;
+        ensure!(
+            body.len() <= MAX_REQUEST_BYTES,
+            "model request exceeds its size limit"
+        );
+        let mut request = self
+            .http
+            .post(format!("{}/chat/completions", self.endpoint))
+            .header("Content-Type", "application/json");
+        if let Some(auth) = &self.auth {
+            request = request.header("Authorization", auth);
+        }
+        receive(request.send(&body[..]))
+    }
+}
+
+/// Read the profile's API key from its local env file when one is registered,
+/// otherwise from the process environment.
+fn api_key(profile: &Profile) -> Result<Option<String>> {
+    let Some(name) = profile.api_key_env.as_deref() else {
+        return Ok(None);
+    };
+    let key = match &profile.env_file {
+        Some(path) => {
+            policy::check_config_path(path)?;
+            let settings = fs::read_to_string(path).context("read the profile's env file")?;
+            settings
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(key, _)| key.trim() == name)
+                .map(|(_, value)| unquote(value.trim()).to_owned())
+                .next_back()
+        }
+        None => env::var(name).ok(),
+    };
+    let key = key
+        .filter(|key| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()))
+        // The variable's name is the person's; an agent may see this error,
+        // so it names the profile and where the person can look (section 5).
+        .with_context(|| {
+            format!(
+                "model profile {} has no usable key; run `filepnt config list` in a terminal to see where it is read from",
+                profile.name
+            )
+        })?;
+    Ok(Some(key))
+}
+
+fn unquote(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|v| v.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    value
+}
+
+fn receive(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value> {
+    let mut response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(code)) => bail!("model endpoint returned HTTP {code}"),
+        Err(_) => bail!("model endpoint request failed; check that it is running"),
+    };
+    ensure!(
+        response.status().is_success(),
+        "unexpected HTTP status from model endpoint"
+    );
+    response
+        .body_mut()
+        .with_config()
+        .limit(128 * 1024)
+        .read_json()
+        .map_err(|_| {
+            anyhow::anyhow!("model endpoint returned an invalid or oversized JSON response")
+        })
+}

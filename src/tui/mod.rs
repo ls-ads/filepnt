@@ -1,0 +1,641 @@
+//! The viewer (convention 11): the inventory's activity, files and plans
+//! for a person to follow and inspect. It offers no operation the CLI and
+//! MCP lack; moving, finding and inspecting rows are presentation.
+//!
+//! It re-reads the database when another process changes it, which SQLite
+//! reports through `PRAGMA data_version`, and on `Ctrl-l`.
+
+pub mod theme;
+
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::{
+    Frame,
+    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
+};
+use serde_json::Value;
+
+use crate::inventory::Inventory;
+use theme::Theme;
+
+const VIEWS: [&str; 3] = ["Activity", "Index", "Plans"];
+/// Rows read per view.
+const ROWS: u32 = 100;
+
+/// What a key, with any count and `g` before it, asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Down(usize),
+    Up(usize),
+    /// `gg`, or `Ngg` for row N.
+    Top(Option<usize>),
+    Bottom,
+    HalfDown,
+    HalfUp,
+    /// `gt` next view, `Ngt` view N.
+    View(Option<usize>),
+    PreviousView,
+    Find,
+    Next,
+    Previous,
+    Help,
+    Refresh,
+    /// `Tab` / `Shift-Tab`: focus between the list and the detail pane.
+    Focus,
+    Quit,
+}
+
+/// Counts and the `g` prefix between keys (convention 11.3 and 11.4).
+#[derive(Default)]
+struct Keys {
+    count: Option<usize>,
+    g: bool,
+}
+
+impl Keys {
+    fn press(&mut self, key: KeyEvent) -> Option<Action> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let KeyCode::Char(digit @ '0'..='9') = key.code
+            && !control
+            && !(digit == '0' && self.count.is_none())
+        {
+            let value = digit.to_digit(10).unwrap_or(0) as usize;
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(value),
+            );
+            return None;
+        }
+        let count = self.count.take();
+        let times = count.unwrap_or(1);
+        if std::mem::take(&mut self.g) {
+            return match key.code {
+                KeyCode::Char('g') => Some(Action::Top(count)),
+                KeyCode::Char('t') => Some(Action::View(count)),
+                KeyCode::Char('T') => Some(Action::PreviousView),
+                _ => None,
+            };
+        }
+        Some(match (key.code, control) {
+            (KeyCode::Char('c'), true) => Action::Quit,
+            (KeyCode::Char('d'), true) => Action::HalfDown,
+            (KeyCode::Char('u'), true) => Action::HalfUp,
+            (KeyCode::Char('l'), true) => Action::Refresh,
+            (KeyCode::Char('j') | KeyCode::Down, false) => Action::Down(times),
+            (KeyCode::Char('k') | KeyCode::Up, false) => Action::Up(times),
+            (KeyCode::Char('G'), false) => Action::Bottom,
+            (KeyCode::Char('g'), false) => {
+                self.g = true;
+                self.count = count;
+                return None;
+            }
+            (KeyCode::Char('/'), false) => Action::Find,
+            (KeyCode::Char('n'), false) => Action::Next,
+            (KeyCode::Char('N'), false) => Action::Previous,
+            (KeyCode::Char('?'), false) => Action::Help,
+            (KeyCode::Tab | KeyCode::BackTab, _) => Action::Focus,
+            (KeyCode::Char('q'), false) => Action::Quit,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(PartialEq)]
+enum Mode {
+    Normal,
+    Find(String),
+    Help,
+}
+
+struct App {
+    view: usize,
+    rows: Vec<Value>,
+    table: TableState,
+    keys: Keys,
+    mode: Mode,
+    query: String,
+    note: Option<String>,
+    root: String,
+    height: usize,
+    /// The detail pane has focus: j and k scroll it.
+    detail_focus: bool,
+    detail_scroll: u16,
+}
+
+impl App {
+    fn new(root: String, note: Option<String>) -> Self {
+        Self {
+            view: 0,
+            rows: Vec::new(),
+            table: TableState::default().with_selected(Some(0)),
+            keys: Keys::default(),
+            mode: Mode::Normal,
+            query: String::new(),
+            note,
+            root,
+            height: 10,
+            detail_focus: false,
+            detail_scroll: 0,
+        }
+    }
+
+    fn read(&mut self, inventory: &Inventory) -> Result<()> {
+        let rows = match self.view {
+            1 => inventory.files(0, ROWS, None)?["items"].take(),
+            2 => inventory.plans(0, ROWS)?["items"].take(),
+            _ => inventory.history(0, ROWS)?["items"].take(),
+        };
+        self.rows = match rows {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        };
+        let last = self.rows.len().saturating_sub(1);
+        self.table
+            .select(Some(self.table.selected().unwrap_or(0).min(last)));
+        Ok(())
+    }
+
+    fn select(&mut self, row: usize) {
+        self.detail_scroll = 0;
+        self.table
+            .select(Some(row.min(self.rows.len().saturating_sub(1))));
+    }
+
+    fn selected(&self) -> usize {
+        self.table.selected().unwrap_or(0)
+    }
+
+    fn find(&mut self, forward: bool) {
+        if self.query.is_empty() || self.rows.is_empty() {
+            return;
+        }
+        let query = self.query.to_lowercase();
+        let count = self.rows.len();
+        let start = self.selected();
+        for step in 1..=count {
+            let index = if forward {
+                (start + step) % count
+            } else {
+                (start + count - step % count) % count
+            };
+            if cells(self.view, &self.rows[index])
+                .iter()
+                .any(|cell| cell.to_lowercase().contains(&query))
+            {
+                self.select(index);
+                self.note = None;
+                return;
+            }
+        }
+        self.note = Some(format!("no row matches {}", self.query));
+    }
+
+    /// Apply an action; true when the viewer should close.
+    fn act(&mut self, action: Action, inventory: &Inventory) -> Result<bool> {
+        let half = (self.height / 2).max(1);
+        if self.detail_focus {
+            let lines = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+            match action {
+                Action::Down(n) => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(lines(n));
+                    return Ok(false);
+                }
+                Action::Up(n) => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(lines(n));
+                    return Ok(false);
+                }
+                Action::Top(_) => {
+                    self.detail_scroll = 0;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        match action {
+            Action::Down(n) => self.select(self.selected().saturating_add(n)),
+            Action::Up(n) => self.select(self.selected().saturating_sub(n)),
+            Action::Top(row) => self.select(row.map_or(0, |row| row.saturating_sub(1))),
+            Action::Bottom => self.select(usize::MAX),
+            Action::HalfDown => self.select(self.selected().saturating_add(half)),
+            Action::HalfUp => self.select(self.selected().saturating_sub(half)),
+            Action::View(target) => {
+                self.view = match target {
+                    Some(n) if (1..=VIEWS.len()).contains(&n) => n - 1,
+                    Some(_) => self.view,
+                    None => (self.view + 1) % VIEWS.len(),
+                };
+                self.table.select(Some(0));
+                self.read(inventory)?;
+            }
+            Action::PreviousView => {
+                self.view = (self.view + VIEWS.len() - 1) % VIEWS.len();
+                self.table.select(Some(0));
+                self.read(inventory)?;
+            }
+            Action::Find => self.mode = Mode::Find(String::new()),
+            Action::Next => self.find(true),
+            Action::Previous => self.find(false),
+            Action::Help => self.mode = Mode::Help,
+            Action::Refresh => self.read(inventory)?,
+            Action::Focus => self.detail_focus = !self.detail_focus,
+            Action::Quit => return Ok(true),
+        }
+        Ok(false)
+    }
+}
+
+/// Columns of a view and the text of a row in them.
+fn columns(view: usize) -> &'static [&'static str] {
+    match view {
+        1 => &["file", "path", "kind", "annotation", "bytes"],
+        2 => &["plan", "status", "scheme", "ready"],
+        _ => &["time", "actor", "kind", "path"],
+    }
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn cells(view: usize, row: &Value) -> Vec<String> {
+    let sensitive = [&row["metadata"], &row["after"], &row["before"]]
+        .iter()
+        .any(|metadata| metadata["sensitive"] == true);
+    let marked = |path: String| {
+        if sensitive {
+            format!("[sensitive] {path}")
+        } else {
+            path
+        }
+    };
+    let clean = |text: String| text.replace(|c: char| c.is_control(), "\u{fffd}");
+    let cells = match view {
+        1 => vec![
+            text(&row["file_id"]),
+            marked(text(&row["path"])),
+            text(&row["metadata"]["kind"]),
+            text(&row["annotation"]["status"]),
+            text(&row["metadata"]["bytes"]),
+        ],
+        2 => vec![
+            text(&row["plan_id"]),
+            text(&row["status"]),
+            text(&row["scheme"]["preset"]),
+            text(&row["ready"]),
+        ],
+        _ => vec![
+            crate::text::time(row["time"].as_str().unwrap_or_default()).unwrap_or_default(),
+            text(&row["actor"]),
+            text(&row["kind"]),
+            marked(text(&row["path"])),
+        ],
+    };
+    cells.into_iter().map(clean).collect()
+}
+
+fn detail(view: usize, row: &Value) -> String {
+    match view {
+        1 => format!(
+            "{} bytes · {} · annotation {}",
+            text(&row["metadata"]["bytes"]),
+            text(&row["path"]),
+            row["annotation"]["status"].as_str().unwrap_or("none")
+        ),
+        2 => format!("plan {} · scheme {}", text(&row["plan_id"]), row["scheme"]),
+        _ => format!("run {} · {}", text(&row["run_id"]), row["after"]),
+    }
+}
+
+const HELP: &[(&str, &str)] = &[
+    ("j k ↓ ↑", "move down or up; a count first moves that many"),
+    ("gg G", "first or last row; Ngg goes to row N"),
+    ("Ctrl-d Ctrl-u", "half a page down or up"),
+    ("gt gT", "next or previous view; Ngt opens view N"),
+    ("/ n N", "find, then the next or previous match"),
+    (
+        "Tab Shift-Tab",
+        "focus the list or the detail pane; j k then scroll it",
+    ),
+    ("Ctrl-l", "redraw and re-read the inventory"),
+    ("?", "this help; any key closes it"),
+    ("q Ctrl-c", "quit"),
+];
+
+fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
+    let [header, body, info, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(5),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    app.height = usize::from(body.height.saturating_sub(3));
+
+    let mut spans = vec![
+        Span::styled(" filepnt ", theme.badge(theme.mauve)),
+        Span::raw(" "),
+    ];
+    for (index, name) in VIEWS.iter().enumerate() {
+        let label = format!(" {} {name} ", index + 1);
+        spans.push(if index == app.view {
+            Span::styled(label, theme.badge(theme.blue))
+        } else {
+            Span::styled(label, Style::new().fg(theme.subtext))
+        });
+    }
+    spans.push(Span::styled(
+        format!("  {}", app.root),
+        Style::new().fg(theme.overlay),
+    ));
+    frame.render_widget(Line::from(spans), header);
+
+    let rows: Vec<Row> = app
+        .rows
+        .iter()
+        .map(|row| Row::new(cells(app.view, row).into_iter().map(Cell::from)))
+        .collect();
+    let widths: Vec<Constraint> = match app.view {
+        1 => vec![
+            Constraint::Length(6),
+            Constraint::Fill(1),
+            Constraint::Length(10),
+            Constraint::Length(11),
+            Constraint::Length(10),
+        ],
+        2 => vec![
+            Constraint::Length(6),
+            Constraint::Length(12),
+            Constraint::Fill(1),
+            Constraint::Length(6),
+        ],
+        _ => vec![
+            Constraint::Length(19),
+            Constraint::Length(10),
+            Constraint::Length(18),
+            Constraint::Fill(1),
+        ],
+    };
+    let empty = app.rows.is_empty();
+    let table = Table::new(rows, widths)
+        .header(
+            Row::new(columns(app.view).iter().copied())
+                .style(Style::new().fg(theme.subtext).add_modifier(Modifier::BOLD)),
+        )
+        .style(Style::new().fg(theme.text))
+        .row_highlight_style(theme.cursor_style(true))
+        .block(
+            Block::new()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(if app.detail_focus {
+                    theme.overlay
+                } else {
+                    theme.mauve
+                }))
+                .title(format!(" {} ", VIEWS[app.view])),
+        );
+    frame.render_stateful_widget(table, body, &mut app.table);
+    if empty {
+        let inner = body.inner(ratatui::layout::Margin::new(2, 2));
+        frame.render_widget(
+            Paragraph::new("nothing yet; run filepnt index on this folder")
+                .style(Style::new().fg(theme.overlay)),
+            inner,
+        );
+    }
+
+    if let Some(row) = app.rows.get(app.selected()) {
+        frame.render_widget(
+            Paragraph::new(detail(app.view, row))
+                .style(Style::new().fg(theme.subtext))
+                .wrap(Wrap { trim: false })
+                .scroll((app.detail_scroll, 0))
+                .block(
+                    Block::new()
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(if app.detail_focus {
+                            theme.mauve
+                        } else {
+                            theme.overlay
+                        }))
+                        .title(" detail "),
+                ),
+            info,
+        );
+    }
+
+    let footer_line = match &app.mode {
+        Mode::Find(text) => Line::from(vec![
+            Span::styled("/", Style::new().fg(theme.mauve)),
+            Span::raw(text.clone()),
+        ]),
+        _ => match &app.note {
+            Some(note) => Line::from(Span::styled(note.clone(), Style::new().fg(theme.peach))),
+            None => Line::from(Span::styled(
+                "j/k move · gt view · / find · ? help · q quit",
+                Style::new().fg(theme.overlay),
+            )),
+        },
+    };
+    frame.render_widget(footer_line, footer);
+
+    if app.mode == Mode::Help {
+        let area = centered(frame.area(), 60, HELP.len() as u16 + 2);
+        let lines: Vec<Line> = HELP
+            .iter()
+            .map(|(keys, what)| {
+                Line::from(vec![
+                    Span::styled(format!("{keys:<15}"), Style::new().fg(theme.mauve)),
+                    Span::styled(*what, Style::new().fg(theme.text)),
+                ])
+            })
+            .collect();
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::new().fg(theme.mauve))
+                    .title(" keys "),
+            ),
+            area,
+        );
+    }
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+pub fn run(inventory: &Inventory) -> Result<()> {
+    let (theme, problem) = theme::load();
+    let mut app = App::new(inventory.root().display().to_string(), problem);
+    app.read(inventory)?;
+    let mut version = inventory.data_version()?;
+    let mut terminal = ratatui::init();
+    let outcome = (|| -> Result<()> {
+        loop {
+            terminal.draw(|frame| draw(frame, &mut app, &theme))?;
+            if !event::poll(Duration::from_millis(500))? {
+                let current = inventory.data_version()?;
+                if current != version {
+                    version = current;
+                    app.read(inventory)?;
+                }
+                continue;
+            }
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match &mut app.mode {
+                Mode::Help => app.mode = Mode::Normal,
+                Mode::Find(text) => match key.code {
+                    KeyCode::Enter => {
+                        app.query = std::mem::take(text);
+                        app.mode = Mode::Normal;
+                        app.find(true);
+                    }
+                    KeyCode::Esc => app.mode = Mode::Normal,
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(ch) => text.push(ch),
+                    _ => {}
+                },
+                Mode::Normal => {
+                    if let Some(action) = app.keys.press(key) {
+                        if action == Action::Refresh {
+                            terminal.clear()?;
+                        }
+                        if app.act(action, inventory)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    })();
+    ratatui::restore();
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn keys(text: &str) -> Vec<Action> {
+        let mut keys = Keys::default();
+        text.chars()
+            .filter_map(|ch| keys.press(key(KeyCode::Char(ch))))
+            .collect()
+    }
+
+    #[test]
+    fn shared_keys_take_counts_and_the_g_prefix() {
+        assert_eq!(keys("5j"), [Action::Down(5)]);
+        assert_eq!(keys("k"), [Action::Up(1)]);
+        assert_eq!(keys("gg"), [Action::Top(None)]);
+        assert_eq!(keys("12gg"), [Action::Top(Some(12))]);
+        assert_eq!(keys("G"), [Action::Bottom]);
+        assert_eq!(keys("gt"), [Action::View(None)]);
+        assert_eq!(keys("3gt"), [Action::View(Some(3))]);
+        assert_eq!(keys("gT"), [Action::PreviousView]);
+        let mut tab = Keys::default();
+        assert_eq!(tab.press(key(KeyCode::Tab)), Some(Action::Focus));
+        assert_eq!(tab.press(key(KeyCode::BackTab)), Some(Action::Focus));
+        assert_eq!(
+            keys("/nN?q"),
+            [
+                Action::Find,
+                Action::Next,
+                Action::Previous,
+                Action::Help,
+                Action::Quit
+            ]
+        );
+        // Bare digits are counts, not view switches; 0 alone is not a count.
+        assert_eq!(keys("2"), []);
+        assert_eq!(keys("0j"), [Action::Down(1)]);
+        let mut state = Keys::default();
+        let control = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert_eq!(state.press(control('d')), Some(Action::HalfDown));
+        assert_eq!(state.press(control('u')), Some(Action::HalfUp));
+        assert_eq!(state.press(control('l')), Some(Action::Refresh));
+        assert_eq!(state.press(control('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn frame_shows_badge_views_rows_and_help() {
+        let mut app = App::new("C:/sample".into(), Some("colors.ini: bad slot".into()));
+        app.rows = vec![
+            json!({"time":"2026-12-11T21:16:32Z","actor":"cli","kind":"added","path":"a.txt","run_id":1}),
+            json!({"time":"2026-12-11T21:16:33Z","actor":"mcp","kind":"added","path":"b.txt",
+                "after":{"sensitive":true},"run_id":1}),
+        ];
+        let theme = Theme::catppuccin_mocha();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for expected in [
+            " filepnt ",
+            " 1 Activity ",
+            " 2 Index ",
+            " 3 Plans ",
+            "2026-12-11 21:16:32",
+            "a.txt",
+            "[sensitive] b.txt",
+            "colors.ini: bad slot",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected} missing from {screen}"
+            );
+        }
+        app.mode = Mode::Help;
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(" keys "), "{screen}");
+    }
+}
