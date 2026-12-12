@@ -295,26 +295,29 @@ pub(crate) fn keep_history(data: &mut Value, fields: &[&str]) {
     data["history"] = json!(history);
 }
 
-/// A fresh record for a new revision, keeping as history what the person
-/// wrote for the earlier one and the history it already had.
-pub(crate) fn carry_history(earlier: &Value) -> Value {
-    let mut history: Vec<Value> = earlier["history"].as_array().cloned().unwrap_or_default();
-    let kept: serde_json::Map<String, Value> = FIELDS
-        .iter()
-        .filter(|field| by_person(earlier, field))
-        .map(|field| ((*field).to_owned(), earlier[*field].clone()))
-        .collect();
-    if !kept.is_empty() {
-        let mut entry = Value::Object(kept);
-        entry["recorded_for"] = earlier["observed"].clone();
-        history.insert(0, entry);
+/// A record for a file's next revision: the fields the person wrote carry
+/// forward as theirs, with their authors, so no agent or model run replaces
+/// them until the person changes or clears them (AUG-007). Earlier history
+/// stays; everything else starts again.
+pub(crate) fn carry_forward(earlier: &Value) -> Value {
+    let mut record = serde_json::Map::new();
+    let mut authors = serde_json::Map::new();
+    for field in FIELDS.iter().filter(|field| by_person(earlier, field)) {
+        record.insert((*field).to_owned(), earlier[*field].clone());
+        if let Some(author) = earlier
+            .get("authors")
+            .and_then(|authors| authors.get(*field))
+        {
+            authors.insert((*field).to_owned(), author.clone());
+        }
     }
-    history.truncate(HISTORY);
-    if history.is_empty() {
-        json!({})
-    } else {
-        json!({ "history": history })
+    if !authors.is_empty() {
+        record.insert("authors".into(), Value::Object(authors));
     }
+    if let Some(history) = earlier.get("history").filter(|history| !history.is_null()) {
+        record.insert("history".into(), history.clone());
+    }
+    Value::Object(record)
 }
 
 /// Whether an annotation still describes the file as last scanned.

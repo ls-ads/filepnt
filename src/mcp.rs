@@ -846,6 +846,9 @@ fn common(
                     if let Ok(path) = crate::config::path() {
                         text = text.replace(&path.display().to_string(), "filepnt's config file");
                     }
+                    if !permissions.content {
+                        text = withhold_authorship(text);
+                    }
                     json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }
             })
@@ -937,6 +940,19 @@ pub(crate) fn call(inventory: &mut Inventory, params: &Value, p: Permissions) ->
     Ok(shape(name, result, p.content, true, &query))
 }
 
+/// The one sentence an agent without content gets for a result refused
+/// because the person wrote a field by hand: authorship is withheld, so it
+/// names no field and no author (AUG-006).
+pub(crate) const KEPT: &str = "this file's annotation is kept as it is; the result was not saved";
+
+fn withhold_authorship(text: String) -> String {
+    if text.contains("written by the person") {
+        KEPT.to_owned()
+    } else {
+        text
+    }
+}
+
 /// The result schema both faces share (convention 6.1): always an object,
 /// compact, paged with `next_cursor`. `agent` hides setup details (IFACE-016);
 /// `content` false strips file-derived fields.
@@ -1001,6 +1017,14 @@ pub(crate) fn shape(
         && let Some(object) = result.as_object_mut()
     {
         object.insert("data_note".into(), json!(DATA_NOTE));
+    }
+    // Without content, a refusal does not say a field is hand-written.
+    if !content && let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(error) = item.get("error").and_then(Value::as_str) {
+                item["error"] = json!(withhold_authorship(error.to_owned()));
+            }
+        }
     }
     // Every time that leaves the tool is RFC 3339 in UTC (IFACE-007).
     crate::inventory::public_times(&mut result);

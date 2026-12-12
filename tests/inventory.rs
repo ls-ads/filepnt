@@ -3033,32 +3033,83 @@ fn the_persons_fields_survive_a_profile_run_on_other_fields() {
 }
 
 #[test]
-fn an_edit_keeps_the_persons_annotation_as_history() {
+fn the_persons_fields_carry_forward_to_the_next_revision() {
     let fixture = Fixture::new();
     fs::write(fixture.path("note.txt"), "a plain note").unwrap();
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n\n[folder {}]\nallow = content annotate\n",
+        folder_key(&fixture.path(""))
+    ));
     fixture.run("index");
     let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
     set_by_hand(
         &fixture,
         "1",
-        json!({"summary":"Written by hand.","model":"synthetic","revision":revision}),
+        json!({"summary":"Written by hand.","tags":["by-hand"],"model":"synthetic","revision":revision}),
     );
+    // The person edits the file; their fields carry forward as theirs.
     fs::write(fixture.path("note.txt"), "a plain note, edited later").unwrap();
     fixture.run("index");
     let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
-    let accepted = fixture.mcp_response(
+    let refused = fixture.mcp_response(
         &["--allow-content"],
         "submit_task",
         json!({"file_id":1,"task":"summarize","revision":revision,"model":"m",
             "result":{"summary":"An agent's summary."}}),
     );
-    assert!(accepted["result"]["isError"].is_null(), "{accepted}");
-    let read = fixture.run_args(&["file", "read", "1"]);
-    assert_eq!(read["annotation"]["summary"], "An agent's summary.");
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    // An agent's pending batch writes no model summary over the person's.
+    let batch = fixture.mcp_response(
+        &["--allow-annotate", "--allow-content"],
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","pending":true}),
+    );
+    assert!(batch["result"]["isError"].is_null(), "{batch}");
+    assert!(
+        batch.to_string().contains("written by the person"),
+        "{batch}"
+    );
+    // Without content the refusal is one fixed sentence: it says nothing of
+    // who wrote which field (AUG-006).
+    let without = fixture.mcp_response(
+        &["--allow-annotate"],
+        "annotate_files",
+        json!({"model":"fake","tasks":"summarize","pending":true}),
+    );
+    let items: Value =
+        serde_json::from_str(without["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
-        read["annotation"]["history"][0]["summary"], "Written by hand.",
+        items["items"][0]["error"],
+        "this file's annotation is kept as it is; the result was not saved",
+        "{items}"
+    );
+    // The person's run shows what it would replace, as for one revision.
+    let plan = fixture.run_args(&["file", "tag", "1", "--model", "fake", "--plan"]);
+    assert_eq!(plan["replaces_hand_written"], json!(["tags"]), "{plan}");
+    // The person changes the summary; the carried tags stay theirs.
+    set_by_hand(
+        &fixture,
+        "1",
+        json!({"summary":"Rewritten by hand.","model":"synthetic","revision":revision}),
+    );
+    let read = fixture.run_args(&["file", "read", "1"]);
+    assert_eq!(
+        read["annotation"]["summary"], "Rewritten by hand.",
         "{read}"
     );
+    assert_eq!(read["annotation"]["tags"], json!(["by-hand"]), "{read}");
+    assert_eq!(
+        read["annotation_status"].as_str().unwrap_or("current"),
+        "current"
+    );
+    let again = fixture.mcp_response(
+        &["--allow-content"],
+        "submit_task",
+        json!({"file_id":1,"task":"tag","revision":revision,"model":"m",
+            "result":{"tags":["agent"]}}),
+    );
+    assert_eq!(again["result"]["isError"], true, "{again}");
 }
 
 #[test]
@@ -3469,17 +3520,13 @@ fn without_content_history_is_a_count() {
     );
     fs::write(fixture.path("note.txt"), "a plain note, edited").unwrap();
     fixture.run("index");
-    let revision = fixture.run_args(&["file", "read", "1"])["revision"].clone();
-    assert!(
-        set_from(
-            &fixture,
-            false,
-            "1",
-            &json!({"summary":"New.","model":"s","revision":revision})
-        )
-        .status
-        .success()
-    );
+    // The person's own profile run replaces the carried summary, keeping it
+    // as history.
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
+    ));
+    fixture.run_args(&["file", "summarize", "1", "--model", "fake", "--yes"]);
     let response = fixture.mcp_response(&[], "list_files", json!({}));
     let files: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

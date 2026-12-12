@@ -8,6 +8,10 @@
 
 ### Changed
 
+- Fields the person wrote carry forward to a file's next revision as theirs: no agent or model run replaces them until the person changes or clears them, and `--plan` lists them as it does for one revision.
+- A batch the person confirmed at a terminal replaces only the hand-written fields they were shown, whatever files a skipped one lets it reach; others are left and counted in `kept_unconfirmed`.
+- Over MCP, a folder that has never been indexed answers every call with "run `filepnt index` first", even when the shared database holds other folders.
+- Without `--allow-content`, a result refused because the person wrote a field is answered with one fixed sentence that names no field.
 - Every time an answer carries is RFC 3339 in UTC: a file's `modified_ns` and `created_ns` (nanoseconds since 1970) are now `modified` and `created`, in file metadata, event `before` and `after`, and annotation history. The inventory still stores nanoseconds.
 - The command line records `cli:terminal` only when stdin is a terminal. Anything else, including data piped on stdin, is `cli:script`, which is guarded like an agent. `annotation set` and `task submit` take `--file PATH` so the person can give their JSON without a pipe.
 - `file summarize`, `file tag`, `file classify` and `file annotate` with a registered model take `--plan`, which lists the hand-written fields a run would replace and changes nothing. At a terminal such a run asks first, unless `--yes`. The replaced text is kept in the annotation's history.

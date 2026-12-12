@@ -1597,3 +1597,64 @@ fn tag_standardization_stops_at_a_token_budget() {
     let db = inventory_db(&fixture);
     assert_eq!(count(&db, "SELECT count(*) FROM tag_vocabulary"), 256);
 }
+
+#[test]
+fn a_confirmed_batch_covers_the_files_listed_never_a_count() {
+    let fixture = Fixture::new();
+    // Found sensitive only on read: past the scan's bound.
+    fs::write(
+        fixture.path("a_over.txt"),
+        text_with_trailing_secret(DETECT_BYTES + 1),
+    )
+    .unwrap();
+    fs::write(fixture.path("b_plain.txt"), "a plain note").unwrap();
+    fs::write(fixture.path("c_mine.txt"), "the person's note").unwrap();
+    let (port, _) = fake_model();
+    fixture.write_config(&format!(
+        "[model fake]\nendpoint = http://127.0.0.1:{port}/v1\nmodel = fake\nprivate = no\n"
+    ));
+    fixture.run("index");
+    let mine = id_of(&fixture, "c_mine.txt");
+    let revision = fixture.run_args(&["file", "read", &mine.to_string()])["revision"].clone();
+    set_by_hand(
+        &fixture,
+        &mine.to_string(),
+        json!({"summary":"Mine.","model":"s","revision":revision}),
+    );
+    let batch = |extra: &[&str]| {
+        fixture.run_args(
+            &[
+                &[
+                    "file",
+                    "annotate",
+                    "--model",
+                    "fake",
+                    "--tasks",
+                    "summarize",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    // The person is shown two files; neither holds a hand-written field.
+    let plan = batch(&["--limit", "2", "--plan"]);
+    let listed: Vec<i64> = plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["file_id"].as_i64().unwrap())
+        .collect();
+    assert!(!listed.contains(&mine), "{plan}");
+    // One of them is skipped as sensitive; the run does not go on to a
+    // third file the person was never shown.
+    let run = batch(&["--limit", "2"]);
+    assert_eq!(run["skipped"], 1, "{run}");
+    assert_eq!(run["kept_unconfirmed"], 1, "{run}");
+    assert!(
+        !run.to_string().contains(&format!("\"file_id\":{mine}")),
+        "{run}"
+    );
+    let read = fixture.run_args(&["file", "read", &mine.to_string()]);
+    assert_eq!(read["annotation"]["summary"], "Mine.", "{read}");
+}

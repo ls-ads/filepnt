@@ -318,6 +318,19 @@ impl Inventory {
             crate::annotations::migrate(&db)?;
         }
         let root_key = path_key(&root);
+        // A folder's first index is the person's: over MCP, a folder never
+        // indexed answers every call with the refusal, whatever else the
+        // shared database holds (MCP-002).
+        if !upgrade
+            && refusal.is_none()
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE root=?1 AND kind='scan_completed')",
+                [&root_key],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            refusal = Some("there is no inventory here yet; run `filepnt index` first");
+        }
         Ok(Self {
             db,
             root,

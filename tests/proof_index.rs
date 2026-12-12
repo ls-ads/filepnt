@@ -993,3 +993,76 @@ fn every_time_that_leaves_the_tool_is_rfc_3339_in_utc_or_the_text_form() {
         assert!(!shown.contains('Z'), "an RFC 3339 time in text: {shown}");
     }
 }
+
+#[test]
+fn a_folders_first_index_is_the_persons_even_when_the_database_exists() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("a.txt"), "a").unwrap();
+    // The shared database exists: the person indexed another folder.
+    fixture.run("index");
+    let other = fixture.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("b.txt"), "b").unwrap();
+    let in_other = |words: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_filepnt"));
+        command
+            .arg("--json")
+            .env("FILEPNT_HOME", fixture.config_dir())
+            .env("FILEPNT_TEST_OS_HOME", fixture.0.join("os"))
+            .env("FILEPNT_TEST_SCHEDULER", fixture.scheduler_dir())
+            .env("FILEPNT_TEST_TERMINAL", "1")
+            .arg("--root")
+            .arg(&other)
+            .arg("--db")
+            .arg(fixture.0.join("inventory.sqlite3"))
+            .args(words);
+        command
+    };
+    let serve = |calls: &[(&str, Value)]| -> Vec<Value> {
+        let mut server = in_other(&["mcp"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = server.stdin.take().unwrap();
+            for (id, (name, arguments)) in calls.iter().enumerate() {
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                        "params":{"name":name,"arguments":arguments}})
+                )
+                .unwrap();
+            }
+        }
+        let output = server.wait_with_output().unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let refused = serve(&[
+        ("status", json!({})),
+        ("index", json!({})),
+        ("list_files", json!({})),
+        ("start_index", json!({})),
+    ]);
+    assert_eq!(refused.len(), 4);
+    for reply in &refused {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply.to_string().contains("run `filepnt index` first"),
+            "{reply}"
+        );
+    }
+    // The agent's index created no inventory for the folder.
+    let status = in_other(&["status"]).output().unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(status["last_scan"].is_null(), "{status}");
+    // Once the person indexes it, the agent may use it.
+    assert!(in_other(&["index"]).output().unwrap().status.success());
+    let served = serve(&[("status", json!({}))]);
+    assert!(served[0]["result"]["isError"].is_null(), "{}", served[0]);
+}

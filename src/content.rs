@@ -713,12 +713,20 @@ impl Inventory {
         let identity = annotations::identity(&metadata)?;
         let revision = fs_scope::revision(&self.root, path)?;
         Ok(match store.get(&identity)? {
-            Some((stored, data)) if stored == revision => fields
-                .iter()
-                .copied()
-                .filter(|field| annotations::by_person(&data, field))
-                .collect(),
-            _ => Vec::new(),
+            Some((stored, data)) => {
+                // For a later revision, what carries forward (AUG-007).
+                let data = if stored == revision {
+                    data
+                } else {
+                    annotations::carry_forward(&data)
+                };
+                fields
+                    .iter()
+                    .copied()
+                    .filter(|field| annotations::by_person(&data, field))
+                    .collect()
+            }
+            None => Vec::new(),
         })
     }
 
@@ -775,8 +783,8 @@ impl Inventory {
         let mut data = match store.get(&identity)? {
             Some((stored, data)) if stored == revision => data,
             // A new revision starts again, but what the person wrote for the
-            // earlier one is kept as history (convention 13.8).
-            Some((_, earlier)) => annotations::carry_history(&earlier),
+            // earlier one carries forward as theirs (AUG-007).
+            Some((_, earlier)) => annotations::carry_forward(&earlier),
             None => json!({}),
         };
         // Each change to a revision's annotation counts one version; a new

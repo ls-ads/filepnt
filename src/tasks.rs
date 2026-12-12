@@ -494,10 +494,12 @@ pub(crate) fn run_batch_asking(
             .collect();
         confirm(&list.join("; "))?;
     }
+    // What the person confirmed, file by file: a run replaces no other
+    // hand-written field, whichever files a skip lets it reach (AUG-006).
+    let confirmed: std::collections::HashSet<(i64, String)> = pairs(&replaced).collect();
     if !batch.options.skip_indexing {
         refresh(inventory, &batch.options, actor)?;
         let (items, _) = batch_plan(inventory, &batch)?;
-        let confirmed: std::collections::HashSet<(i64, String)> = pairs(&replaced).collect();
         ensure!(
             pairs(&replacing(&items)).all(|pair| confirmed.contains(&pair)),
             "the index changed since you were asked and the run would now replace more of what you wrote by hand; nothing was replaced, run it again"
@@ -505,7 +507,7 @@ pub(crate) fn run_batch_asking(
     }
     let mut batch = batch;
     batch.options.skip_indexing = true;
-    run_batch(inventory, batch, actor)
+    run_within(inventory, batch, actor, Some(&confirmed))
 }
 
 /// The planned items that replace hand-written fields.
@@ -679,6 +681,18 @@ pub(crate) fn run_batch(
     batch: BatchOptions,
     actor: &str,
 ) -> Result<Value> {
+    run_within(inventory, batch, actor, None)
+}
+
+/// A batch over the candidates. With `confirmed`, the (file, field) pairs
+/// the person agreed to replace, a file whose other hand-written fields the
+/// run would replace is left as it is and counted as kept.
+fn run_within(
+    inventory: &mut Inventory,
+    batch: BatchOptions,
+    actor: &str,
+    confirmed: Option<&std::collections::HashSet<(i64, String)>>,
+) -> Result<Value> {
     crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
     check_budget(batch.budget_tokens)?;
     refresh(inventory, &batch.options, actor)?;
@@ -687,6 +701,7 @@ pub(crate) fn run_batch(
     let mut privacy = annotations::Privacy::default();
     let mut results: Vec<Value> = Vec::new();
     let mut skipped = 0;
+    let mut kept = 0;
     let mut next_after = None;
     let mut budget_reached = false;
     for (file, path, metadata) in candidates(inventory, batch.after)? {
@@ -705,6 +720,15 @@ pub(crate) fn run_batch(
             skipped += 1;
             continue;
         }
+        if let Some(confirmed) = confirmed
+            && inventory
+                .hand_written(file, &fields(&batch.tasks))?
+                .iter()
+                .any(|field| !confirmed.contains(&(file, (*field).to_owned())))
+        {
+            kept += 1;
+            continue;
+        }
         let result = process(inventory, file, &batch.tasks, &mut runner, actor).unwrap_or_else(
             |error| json!({"status":"failed","file_id":file,"error":format!("{error:#}")}),
         );
@@ -716,6 +740,9 @@ pub(crate) fn run_batch(
         results.push(result);
     }
     let mut output = json!({"processed":results.len(),"skipped":skipped,"next_after":next_after});
+    if confirmed.is_some() {
+        output["kept_unconfirmed"] = json!(kept);
+    }
     if let Runner::Model { .. } = runner {
         output["tokens_used"] = json!(runner.tokens_used());
         output["budget_reached"] = json!(budget_reached);
