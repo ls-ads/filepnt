@@ -2279,7 +2279,8 @@ fn earlier_registry_and_folder_names_are_migrated() {
         )
         .unwrap();
     }
-    // An agent's call reads the old registry but never rewrites the person's files.
+    // An agent's call never migrates the person's registry: it is told to
+    // run the CLI once (MCP-002).
     let mut server = fixture
         .command()
         .env("FILEPNT_HOME", &home)
@@ -2297,7 +2298,11 @@ fn earlier_registry_and_folder_names_are_migrated() {
     let response: Value =
         serde_json::from_slice(&server.wait_with_output().unwrap().stdout).unwrap();
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("kept"), "{response}");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        text.contains("run `filepnt config list` first"),
+        "{response}"
+    );
     assert!(home.join("models.sqlite3").is_file());
     assert!(!home.join("models.sqlite3.migrated").exists());
     assert!(!home.join("config.ini").exists());
@@ -3258,6 +3263,26 @@ fn mcp_start_changes_nothing_of_the_persons() {
         )
         .unwrap();
     assert!(legacy, "the agent's start migrated the person's inventory");
+
+    // A table this version adds is an upgrade too, and an agent's read
+    // caches nothing.
+    db.execute_batch("DROP TABLE annotations; DROP TABLE detected_sensitive;")
+        .unwrap();
+    drop(db);
+    let refused = fixture
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    fixture.run("index");
+    fixture.mcp("read_file", json!({"file_id":1}));
+    let db = rusqlite::Connection::open(fixture.0.join("inventory.sqlite3")).unwrap();
+    let cached: i64 = db
+        .query_row("SELECT count(*) FROM extract_cache", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(cached, 0, "an agent's read wrote the extract cache");
 }
 
 #[test]

@@ -479,6 +479,10 @@ impl Inventory {
     }
 
     fn cache_extract(&self, revision: &str, extractor: &str, text: &str) {
+        // An agent's read writes nothing but its answer (MCP-002).
+        if self.agent {
+            return;
+        }
         // Best effort: a busy database only costs a future re-extraction.
         let _ = self.db.execute(
             "INSERT OR REPLACE INTO extract_cache(revision,extractor,text,used)

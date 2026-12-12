@@ -285,6 +285,18 @@ pub(crate) fn needs_upgrade(db: &Connection) -> Result<bool> {
     if table("annotations")? || table("job_files")? {
         return Ok(true);
     }
+    // A table this version adds that the inventory lacks is an upgrade too.
+    for line in include_str!("schema.sql")
+        .lines()
+        .chain(STORE_SCHEMA.lines())
+    {
+        if let Some(rest) = line.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ")
+            && let Some(name) = rest.split([' ', '(']).next()
+            && !table(name)?
+        {
+            return Ok(true);
+        }
+    }
     if table("events")?
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='message')",

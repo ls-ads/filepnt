@@ -457,6 +457,13 @@ fn migrate(config: &mut Config) -> Result<bool> {
     if !legacy.is_file() {
         return Ok(false);
     }
+    // Serving MCP, nothing of the person's is migrated: the person runs the
+    // CLI once, which moves the old registry into config.ini (MCP-002).
+    if folders::is_read_only() {
+        bail!(
+            "an earlier filepnt's model registry has not been moved into config.ini yet; run `filepnt config list` first"
+        );
+    }
     let keep_private = folders::same_folder(&data, &folders::os_data_dir()?) && trusted()?;
     let db = rusqlite::Connection::open_with_flags(
         &legacy,
@@ -508,10 +515,6 @@ fn migrate(config: &mut Config) -> Result<bool> {
     // Close the database before renaming it, which Windows requires.
     drop(db);
     config.validate()?;
-    // Serving MCP, an old registry is merged in memory only.
-    if folders::is_read_only() {
-        return Ok(false);
-    }
     fs::rename(&legacy, data.join(format!("{LEGACY_REGISTRY}.migrated")))
         .context("rename the old model registry after moving it to config.ini")?;
     Ok(true)
