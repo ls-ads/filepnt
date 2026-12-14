@@ -10,6 +10,7 @@ use common::HomeIn;
 
 use std::{
     fs,
+    io::Write,
     process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -57,20 +58,36 @@ fn decoy_allowances_are_never_honoured_without_the_seam() {
     };
     // The server opens only an inventory the person made.
     assert!(filepnt().arg("index").output().unwrap().status.success());
-    let output = filepnt().args(["mcp", "--allow-content"]).output().unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    let message = String::from_utf8_lossy(&output.stderr);
+    let mut server = filepnt()
+        .args(["mcp", "--allow-content"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        server.stdin.take().unwrap(),
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read_file","arguments":{{"file_id":1}}}}}}"#
+    )
+    .unwrap();
+    let output = server.wait_with_output().unwrap();
     // The real lookup ignores the decoys. On Windows the operating system
     // gives the per-user folder only for the user's real profile, and the
     // sandbox's profile folder is not it: there the lookup itself refuses,
     // so no allowance is honoured at all. Elsewhere it finds the real folder,
-    // which is not the decoys'.
-    let expected = if cfg!(windows) {
-        "cannot ask the operating system for the per-user config folder, so no allowance is honoured"
+    // which is not the decoys', and content is withheld (MCP-004).
+    if cfg!(windows) {
+        assert!(!output.status.success(), "{output:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("cannot ask the operating system for the per-user config folder, so no allowance is honoured"),
+            "{message}"
+        );
     } else {
-        "never read for allowances"
-    };
-    assert!(message.contains(expected), "{message}");
+        assert!(output.status.success(), "{output:?}");
+        let answer = String::from_utf8_lossy(&output.stdout);
+        assert!(answer.contains("--allow content"), "{answer}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
