@@ -35,6 +35,39 @@ pub struct Inventory {
     pub(crate) blind: bool,
 }
 
+/// The folders the person has indexed into `database`, read without
+/// writing anything; none when there is no inventory, or one an earlier
+/// filepnt made that only the person's command upgrades (MCP-002).
+pub fn indexed_roots(database: &Path) -> Result<Vec<PathBuf>> {
+    if !database.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = read_only(database)?;
+    if crate::annotations::needs_upgrade(&db)? {
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        db.prepare("SELECT DISTINCT root FROM events WHERE kind='scan_completed'")?;
+    let roots = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|key| key.map(|key| key_path(&key)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(roots)
+}
+
+/// The indexed folder that holds `folder`, the innermost when indexed
+/// folders nest (A19). `folder` is resolved first; one that cannot be is
+/// held by none.
+pub fn containing(database: &Path, folder: &Path) -> Result<Option<PathBuf>> {
+    let Ok(folder) = folder.canonicalize() else {
+        return Ok(None);
+    };
+    Ok(indexed_roots(database)?
+        .into_iter()
+        .filter(|root| folder.starts_with(root))
+        .max_by_key(|root| root.components().count()))
+}
+
 /// Open a database only to read its schema: immutable, so SQLite writes no
 /// journal, WAL or shared-memory file beside it (A17).
 fn read_only(database: &Path) -> Result<Connection> {
@@ -378,6 +411,29 @@ impl Inventory {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// An inventory for a server that serves no folder: every call answers
+    /// with the sentence naming `filepnt index` (A19, A17).
+    pub fn unserved(database: &Path) -> Result<Self> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "CREATE TEMP TABLE write_message (message TEXT NOT NULL);
+             CREATE TEMP TABLE written (id INTEGER PRIMARY KEY);",
+        )?;
+        db.execute_batch(crate::annotations::STORE_SCHEMA)?;
+        Ok(Self {
+            db,
+            root: PathBuf::new(),
+            root_key: Vec::new(),
+            database: database.to_path_buf(),
+            adapters: crate::content::Adapters::default(),
+            agent: true,
+            blind: true,
+            refusal: Some(crate::folders::RUN_INDEX_FIRST),
+            quick_hash: false,
+        })
     }
 
     /// Start a write: events recorded from now carry `message`, and

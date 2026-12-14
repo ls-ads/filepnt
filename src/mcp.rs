@@ -1,6 +1,7 @@
 use std::{
     io::{self, BufRead, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -64,7 +65,7 @@ fn instructions(p: Permissions) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "Filepnt inventories a folder, tracks file history in a local ledger, plans reversible moves, and runs predefined summarize, tag and classify tasks with a registered model. Call `status` first. Files in folders marked private are never readable here. Powers are granted by the person when starting the server: {list}. A call without its power is refused naming the flag. Writes take an optional `message` (why), kept with their events."
+        "Filepnt inventories a folder, tracks file history in a local ledger, plans reversible moves, and runs predefined summarize, tag and classify tasks with a registered model. Call `status` first. Files in folders marked private are never readable here. Powers are granted by the person when starting the server: {list}. A call without its power is refused naming the flag. Any call may give `folder`, another folder the person allows. Writes take an optional `message` (why), kept with their events."
     )
 }
 
@@ -77,6 +78,71 @@ pub struct Permissions {
     pub vision: bool,
     pub apply: bool,
     pub schedule: bool,
+}
+
+impl Permissions {
+    /// The launch flags are the ceiling and the folder's allowance decides
+    /// (A19): a power holds only where both give it. No power that reads
+    /// content opens a private folder.
+    pub fn within(self, allowed: &[String], private: bool) -> Self {
+        let has = |name: &str| allowed.iter().any(|power| power == name);
+        Self {
+            env_names: self.env_names && has("env-names") && !private,
+            content: self.content && has("content") && !private,
+            annotate: self.annotate && has("annotate"),
+            prune: self.prune && has("prune"),
+            vision: self.vision && has("vision"),
+            apply: self.apply && has("apply"),
+            schedule: self.schedule && has("schedule"),
+        }
+    }
+}
+
+/// What a call may reach beyond the folder the server serves: another
+/// indexed folder, named by `folder`, that the person allows (A19).
+pub struct Reach {
+    pub database: PathBuf,
+    pub launch: Permissions,
+    pub adapters: Option<PathBuf>,
+}
+
+static REACH: OnceLock<Reach> = OnceLock::new();
+
+/// Set once, when the server starts.
+pub fn set_reach(reach: Reach) {
+    let _ = REACH.set(reach);
+}
+
+/// The one answer to a `folder` that is not an indexed folder the person
+/// allows, the same whether or not it exists (A19).
+pub(crate) const NOT_SERVED: &str = "filepnt serves no such folder: name a folder the person has indexed and allowed with `filepnt config set FOLDER --allow ...`";
+
+/// Open the folder a call names, with the powers its allowance gives.
+fn named_folder(folder: &Value) -> Result<(Inventory, Permissions)> {
+    let refuse = || anyhow::anyhow!(NOT_SERVED);
+    let reach = REACH.get().ok_or_else(refuse)?;
+    let folder = folder
+        .as_str()
+        .filter(|folder| !folder.is_empty())
+        .ok_or_else(refuse)?;
+    let root = crate::inventory::containing(&reach.database, Path::new(folder))
+        .ok()
+        .flatten()
+        .ok_or_else(refuse)?;
+    let allowed = crate::config::allowance(&root)
+        .ok()
+        .flatten()
+        .ok_or_else(refuse)?;
+    let private = policy::private_root(&root).map_or(true, |found| found.is_some());
+    let mut inventory = Inventory::open_for_agent(&reach.database, &root).map_err(|_| refuse())?;
+    if inventory.refusal.is_some() {
+        return Err(refuse());
+    }
+    inventory.agent = true;
+    if let Some(path) = &reach.adapters {
+        inventory.adapters = crate::content::load_adapters(path)?;
+    }
+    Ok((inventory, reach.launch.within(&allowed, private)))
 }
 
 pub fn serve(inventory: &mut Inventory, permissions: Permissions) -> Result<()> {
@@ -800,22 +866,35 @@ fn common(
             else {
                 return Err((INVALID_PARAMS, format!("there is no tool `{name}`")));
             };
-            let arguments = match params.get("arguments") {
+            let mut arguments = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(arguments) => arguments.clone(),
             };
+            let mut permissions = permissions;
             // A server that may not use its inventory answers every call with
             // the one sentence naming the command to run, whatever the
             // arguments (A17).
             let outcome = match inventory.refusal {
                 Some(refusal) => Err(anyhow::anyhow!(refusal)),
-                None => validate(&tool["inputSchema"], &arguments, "").and_then(|()| {
-                    call(
-                        inventory,
-                        &json!({"name":name,"arguments":arguments}),
-                        permissions,
-                    )
-                }),
+                None => {
+                    // `folder`, which any call may give, is named once in the
+                    // instructions rather than in every schema (A19).
+                    let named = arguments
+                        .as_object_mut()
+                        .and_then(|arguments| arguments.remove("folder"));
+                    validate(&tool["inputSchema"], &arguments, "").and_then(|()| {
+                        let params = json!({"name":name,"arguments":arguments});
+                        match named {
+                            None => call(inventory, &params, permissions),
+                            Some(folder) => {
+                                named_folder(&folder).and_then(|(mut other, powers)| {
+                                    permissions = powers;
+                                    call(&mut other, &params, powers)
+                                })
+                            }
+                        }
+                    })
+                }
             };
             Ok(match outcome {
                 Ok(mut value) => {

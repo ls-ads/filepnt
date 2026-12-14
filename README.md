@@ -57,11 +57,13 @@ Keys are read from the environment or a dotenv file, never stored. A folder mark
 
 ## For agents
 
+Add filepnt once, for every session:
+
 ```sh
-filepnt install mcp-claude-code ./sample --allow-content --run
+filepnt install mcp-claude-code --allow-content --run
 ```
 
-`install mcp-opencode` does the same for OpenCode. Without a power, an agent sees paths, kinds, statuses and counts. Each power needs its launch flag and an allowance you type for that folder:
+Each session then gets the indexed folder it is in. `install mcp-opencode` does the same for OpenCode. Without a power, an agent sees paths, kinds, statuses and counts. Each power needs its launch flag and an allowance you type for that folder, such as `filepnt config set ./sample --allow content`:
 
 - `--allow-content`: read extracts, see summaries and tags, search by them, and save annotations.
 - `--allow-annotate`: have your registered model annotate files and standardize tags.

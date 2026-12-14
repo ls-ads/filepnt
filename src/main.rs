@@ -403,6 +403,10 @@ enum Command {
         /// (typed confirmation), then add the server to the client's configuration.
         #[arg(long)]
         run: bool,
+        /// Where the registration goes: `user` (the default without a folder) serves the
+        /// indexed folder each session is in; `project` pins the server to one folder.
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
     },
     /// Execute an installed job (kept for jobs installed before `job run`).
     #[command(hide = true)]
@@ -658,8 +662,11 @@ fn group_about(group: &str) -> &'static str {
 /// The command tree as derived, with every command under its internal name.
 fn flat_cli() -> clap::Command {
     fn relax(command: clap::Command) -> clap::Command {
+        // `install CLIENT` names the client first and its folder only when
+        // pinned (A19): a lone word is the client, never the folder.
+        let missing = command.get_name() != "install";
         command
-            .allow_missing_positional(true)
+            .allow_missing_positional(missing)
             .mut_subcommands(relax)
     }
     Args::command().mut_subcommands(relax)
@@ -883,28 +890,65 @@ fn command_scope(
 }
 
 /// Client setup for `filepnt install` (convention 4); `install_run` performs it.
-fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_json::Value> {
-    let root = root.canonicalize().context("resolve the folder to serve")?;
-    let root = root
-        .to_str()
-        .context("the folder path must be UTF-8")?
-        .to_owned();
-    let mut command = vec!["filepnt".to_owned(), "mcp".to_owned(), root];
+/// OpenCode's own configuration file for the person, where a server
+/// registered once for every project goes.
+fn opencode_global() -> Result<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let config = absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".config")))
+        .or_else(|| absolute("USERPROFILE").map(|home| home.join(".config")))
+        .context("set HOME to find OpenCode's configuration")?;
+    Ok(config.join("opencode").join("opencode.json"))
+}
+
+fn install_snippet(
+    client: &str,
+    root: Option<&Path>,
+    powers: Powers,
+    project: bool,
+) -> Result<serde_json::Value> {
+    let mut command = vec!["filepnt".to_owned(), "mcp".to_owned()];
+    let root = match root {
+        Some(root) => {
+            let root = root.canonicalize().context("resolve the folder to serve")?;
+            let root = root
+                .to_str()
+                .context("the folder path must be UTF-8")?
+                .to_owned();
+            command.push(root.clone());
+            Some(root)
+        }
+        None => None,
+    };
     command.extend(powers.flags().into_iter().map(str::to_owned));
     let granted = powers.flags();
-    let allowance = (!granted.is_empty()).then(|| {
-        format!(
-            "filepnt config set {} --allow {}",
-            config::folder_key(Path::new(&command[2])),
-            granted
-                .iter()
-                .map(|flag| flag.trim_start_matches("--allow-"))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
+    let powers_list = granted
+        .iter()
+        .map(|flag| flag.trim_start_matches("--allow-"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let allowance = (!granted.is_empty()).then(|| match &root {
+        Some(root) => format!(
+            "filepnt config set {} --allow {powers_list}",
+            config::folder_key(Path::new(root))
+        ),
+        // Registering once grants nothing anywhere: each folder is allowed
+        // by the person on its own (A19).
+        None => {
+            format!("filepnt config set FOLDER --allow {powers_list}, for each folder you allow")
+        }
     });
     let note = if granted.is_empty() {
         "starts with no powers: the agent can read metadata and plan, but not read content or write; add --allow-* flags to `filepnt install` to grant them".to_owned()
+    } else if root.is_none() {
+        format!(
+            "grants at most {} in each folder, and only what you allow for that folder",
+            granted.join(", ")
+        )
     } else {
         format!(
             "grants {}; drop a flag to withhold that power",
@@ -913,24 +957,42 @@ fn install_snippet(client: &str, root: &Path, powers: Powers) -> Result<serde_js
     };
     Ok(match client {
         "mcp-claude-code" => {
-            let mut args: Vec<String> = ["claude", "mcp", "add", "filepnt", "--"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let mut args: Vec<String> = vec!["claude".into(), "mcp".into(), "add".into()];
+            match (&root, project) {
+                (None, _) => args.extend(["--scope".into(), "user".into()]),
+                (Some(_), true) => args.extend(["--scope".into(), "project".into()]),
+                (Some(_), false) => {}
+            }
+            args.extend(["filepnt".into(), "--".into()]);
             args.extend(command);
+            let how = if root.is_some() {
+                "run this to let Claude Code use filepnt on this folder"
+            } else {
+                "run this once to let Claude Code use filepnt in every session, on the indexed folder it is in"
+            };
             serde_json::json!({
-                "how": "run this to let Claude Code use filepnt on this folder",
+                "how": how,
                 "command": args,
                 "powers": note,
                 "allowance": allowance,
             })
         }
-        "mcp-opencode" => serde_json::json!({
-            "how": "merge into opencode.json",
-            "config": {"mcp": {"filepnt": {"type": "local", "command": command, "enabled": true}}},
-            "powers": note,
-            "allowance": allowance,
-        }),
+        "mcp-opencode" => {
+            let how = if root.is_some() {
+                "merge into opencode.json".to_owned()
+            } else {
+                format!(
+                    "merge once into {}, for every project",
+                    opencode_global()?.display()
+                )
+            };
+            serde_json::json!({
+                "how": how,
+                "config": {"mcp": {"filepnt": {"type": "local", "command": command, "enabled": true}}},
+                "powers": note,
+                "allowance": allowance,
+            })
+        }
         other => bail!(
             "install targets: {} (not `{other}`)",
             INSTALL_TARGETS.join(", ")
@@ -984,7 +1046,7 @@ fn is_program(path: &Path) -> bool {
 
 fn install_run(
     client: &str,
-    root: &Path,
+    root: Option<&Path>,
     powers: Powers,
     snippet: serde_json::Value,
 ) -> Result<serde_json::Value> {
@@ -993,27 +1055,37 @@ fn install_run(
         .iter()
         .map(|flag| flag.trim_start_matches("--allow-").to_owned())
         .collect();
-    let opencode = std::env::current_dir()
-        .context("find the current folder")?
-        .join("opencode.json");
+    let opencode = match root {
+        Some(_) => std::env::current_dir()
+            .context("find the current folder")?
+            .join("opencode.json"),
+        None => opencode_global()?,
+    };
     let target = match client {
         "mcp-opencode" => format!("the `filepnt` server in {}", opencode.display()),
+        _ if root.is_none() => {
+            "Claude Code's `filepnt` server for you (`claude mcp add --scope user`)".to_owned()
+        }
         _ => "Claude Code's `filepnt` server (`claude mcp add`)".to_owned(),
     };
-    eprintln!(
-        "filepnt: install will set {target} to serve {}",
-        root.display()
-    );
-    if !granted.is_empty() {
+    match root {
+        Some(root) => eprintln!(
+            "filepnt: install will set {target} to serve {}",
+            root.display()
+        ),
+        None => eprintln!(
+            "filepnt: install will set {target} to serve the indexed folder each session is in; it allows nothing anywhere"
+        ),
+    }
+    if root.is_some() && !granted.is_empty() {
         eprintln!(
             "filepnt: and allow {} for that folder in your per-user configuration",
             granted.join(", ")
         );
     }
-    let allowance = if granted.is_empty() {
-        serde_json::Value::Null
-    } else {
-        config::set_folder(root, &granted)?
+    let allowance = match root {
+        Some(root) if !granted.is_empty() => config::set_folder(root, &granted)?,
+        _ => serde_json::Value::Null,
     };
     match client {
         "mcp-opencode" => {
@@ -1042,6 +1114,10 @@ fn install_run(
                 .with_context(|| format!("`mcp` in {} is not an object", opencode.display()))?;
             let replaced = servers.insert("filepnt".to_owned(), entry).is_some();
             let text = serde_json::to_string_pretty(&document)? + "\n";
+            if let Some(parent) = opencode.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
             let temporary = opencode.with_extension("json.filepnt-tmp");
             fs::write(&temporary, text)
                 .with_context(|| format!("write {}", temporary.display()))?;
@@ -1080,6 +1156,57 @@ fn install_run(
             )
         }
     }
+}
+
+fn mcp_permissions(powers: Powers) -> mcp::Permissions {
+    mcp::Permissions {
+        env_names: powers.allow_env_names,
+        content: powers.allow_content,
+        annotate: powers.allow_annotate,
+        prune: powers.allow_prune,
+        vision: powers.allow_vision,
+        apply: powers.allow_apply,
+        schedule: powers.allow_schedule,
+    }
+}
+
+/// `filepnt mcp` with no folder: serve the indexed folder that holds the
+/// folder the operating system reports for this process, never one named in
+/// the environment or by a call, with the powers that folder's allowance
+/// gives under the launch flags. Outside every indexed folder the server
+/// still starts, and every call names `filepnt index` (A19).
+fn serve_unpinned(db: Option<PathBuf>, adapters: Option<PathBuf>, powers: Powers) -> Result<()> {
+    let database = match db {
+        Some(path) => path,
+        None => folders::data_dir()?.join("inventory.sqlite3"),
+    };
+    let launch = mcp_permissions(powers);
+    if let Some(path) = &adapters {
+        policy::check_config_path(path)?;
+    }
+    mcp::set_reach(mcp::Reach {
+        database: database.clone(),
+        launch,
+        adapters: adapters.clone(),
+    });
+    let here =
+        std::env::current_dir().context("ask the operating system for the current folder")?;
+    let (mut inventory, permissions) = match inventory::containing(&database, &here)? {
+        Some(root) => {
+            let mut inventory = inventory::Inventory::open_for_agent(&database, &root)?;
+            if let Some(path) = &adapters {
+                inventory.adapters = content::load_adapters(path)?;
+            }
+            let allowed = config::allowance(&root)?.unwrap_or_default();
+            let private = policy::private_root(&root)?.is_some();
+            (inventory, launch.within(&allowed, private))
+        }
+        None => (
+            inventory::Inventory::unserved(&database)?,
+            launch.within(&[], true),
+        ),
+    };
+    mcp::serve(&mut inventory, permissions)
 }
 
 fn main() -> std::process::ExitCode {
@@ -1253,15 +1380,25 @@ fn run() -> Result<()> {
             target,
             powers,
             run,
+            scope,
         } => {
-            let root = target
-                .directory
-                .clone()
-                .or(args.root.clone())
-                .context("name the folder the MCP server should serve")?;
-            let snippet = install_snippet(client, &root, *powers)?;
+            // Without a folder the server is registered once for the person
+            // and serves the indexed folder each session is in (A19); a
+            // folder, or `--scope project`, pins it to one folder.
+            let named = target.directory.clone().or(args.root.clone());
+            let pinned = match (scope.as_deref(), named) {
+                (Some("user"), Some(_)) => bail!(
+                    "--scope user serves the folder each session is in; leave the folder out, or use --scope project to pin it"
+                ),
+                (Some("project"), None) => {
+                    Some(std::env::current_dir().context("find the current folder to pin")?)
+                }
+                (_, named) => named,
+            };
+            let project = scope.as_deref() == Some("project");
+            let snippet = install_snippet(client, pinned.as_deref(), *powers, project)?;
             Some(if *run {
-                install_run(client, &root, *powers, snippet)?
+                install_run(client, pinned.as_deref(), *powers, snippet)?
             } else {
                 snippet
             })
@@ -1318,6 +1455,14 @@ fn run() -> Result<()> {
     };
     if let Some(result) = registry_result {
         return output.emit(result);
+    }
+    // Added once for the person, the server serves the indexed folder the
+    // session is in (A19).
+    if let Command::Mcp { target, powers } = &command
+        && target.directory.is_none()
+        && args.root.is_none()
+    {
+        return serve_unpinned(args.db, args.adapters, *powers);
     }
     let (root, file_target) = command_scope(args.root, &command)?;
     if matches!(command, Command::View { .. })
@@ -1555,6 +1700,11 @@ fn run() -> Result<()> {
                     missing.join(",")
                 );
             }
+            mcp::set_reach(mcp::Reach {
+                database: db.clone(),
+                launch: mcp_permissions(powers),
+                adapters: args.adapters.clone(),
+            });
             return mcp::serve(
                 &mut inventory,
                 mcp::Permissions {
@@ -1701,7 +1851,8 @@ mod tests {
             .get_arguments()
             .filter(|arg| !arg.is_global_set())
             .map(|arg| arg.get_id().to_string())
-            // The folder is the target on the CLI and fixed at server start on MCP.
+            // The folder is the CLI's DIRECTORY; on MCP it is the session's,
+            // or the `folder` any call may give, named in the instructions (A19).
             .filter(|id| !["help", "version", "directory"].contains(&id.as_str()))
             .collect()
     }

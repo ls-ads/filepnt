@@ -542,7 +542,13 @@ fn save_confirmed(before: &Config, after: &Config) -> Result<()> {
 /// Allowances are read only from the file in the folder the operating system
 /// reports, whatever FILEPNT_HOME, APPDATA, HOME or XDG_CONFIG_HOME say
 /// (convention 8.9). Returns the powers missing and the file read.
-pub(crate) fn missing_allowances(root: &Path, granted: &[&str]) -> Result<(Vec<String>, PathBuf)> {
+/// The powers the person allows for `root` in the per-user configuration,
+/// or None when it has no entry there (A19).
+pub(crate) fn allowance(root: &Path) -> Result<Option<Vec<String>>> {
+    Ok(allowance_in(root)?.0)
+}
+
+fn allowance_in(root: &Path) -> Result<(Option<Vec<String>>, PathBuf)> {
     let file = folders::os_config_dir()
         .context("cannot ask the operating system for the per-user config folder, so no allowance is honoured")?
         .join(FILE);
@@ -551,10 +557,13 @@ pub(crate) fn missing_allowances(root: &Path, granted: &[&str]) -> Result<(Vec<S
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
     };
-    let allowed = config
-        .folder(root)
-        .map(|folder| folder.allow.clone())
-        .unwrap_or_default();
+    let allowed = config.folder(root).map(|folder| folder.allow.clone());
+    Ok((allowed, file))
+}
+
+pub(crate) fn missing_allowances(root: &Path, granted: &[&str]) -> Result<(Vec<String>, PathBuf)> {
+    let (allowed, file) = allowance_in(root)?;
+    let allowed = allowed.unwrap_or_default();
     let missing = granted
         .iter()
         .filter(|power| !allowed.iter().any(|allowed| allowed == *power))

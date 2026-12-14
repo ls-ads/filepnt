@@ -163,6 +163,57 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    /// `filepnt mcp` as a registration made once for the person starts it
+    /// (A19): no folder on the launch line, run from `folder`. Each call is
+    /// one `tools/call`; the answers come back in order.
+    pub fn unpinned(&self, folder: &Path, flags: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
+        self.unpinned_with(folder, flags, calls, |_| {})
+    }
+
+    /// As `unpinned`, with the command changed first by `adjust`.
+    pub fn unpinned_with(
+        &self,
+        folder: &Path,
+        flags: &[&str],
+        calls: &[(&str, Value)],
+        adjust: impl FnOnce(&mut Command),
+    ) -> Vec<Value> {
+        let mut command = self.plain_command();
+        command
+            .arg("--json")
+            .env("FILEPNT_HOME", self.config_dir())
+            .env("FILEPNT_TEST_OS_HOME", self.0.join("os"))
+            .arg("--db")
+            .arg(self.0.join("inventory.sqlite3"))
+            .arg("mcp")
+            .args(flags)
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        adjust(&mut command);
+        let mut process = command.spawn().unwrap();
+        {
+            let mut stdin = process.stdin.take().unwrap();
+            for (id, (name, arguments)) in calls.iter().enumerate() {
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id + 1,"method":"tools/call",
+                        "params":{"name":name,"arguments":arguments}})
+                )
+                .unwrap();
+            }
+        }
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     /// Index once, as the person, if there is no inventory yet.
     pub fn ensure_inventory(&self) {
         if !self.0.join("inventory.sqlite3").exists() {
