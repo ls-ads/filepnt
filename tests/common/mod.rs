@@ -141,9 +141,19 @@ impl Drop for Fixture {
 
 impl Fixture {
     /// Call one MCP tool on a server started with `flags`; return the JSON-RPC response.
-    pub fn mcp_response(&self, flags: &[&str], name: &str, arguments: Value) -> Value {
+    pub fn mcp_response(&self, flags: &[&str], name: &str, mut arguments: Value) -> Value {
         // An agent's server opens only an inventory the person made (MCP-002).
         self.ensure_inventory();
+        // These agents confirm each run of a registered model, as every
+        // spend must (MCP-004); tests/default_powers.rs proves the refusal
+        // without it.
+        if SPENDING.contains(&name)
+            && arguments["model"].is_string()
+            && arguments["model"] != "caller"
+            && let Some(object) = arguments.as_object_mut()
+        {
+            object.entry("confirm").or_insert(json!(true));
+        }
         let mut process = self
             .command()
             .arg("mcp")
@@ -178,11 +188,32 @@ impl Fixture {
         calls: &[(&str, Value)],
         adjust: impl FnOnce(&mut Command),
     ) -> Vec<Value> {
+        let requests: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(id, (name, arguments))| {
+                json!({"jsonrpc":"2.0","id":id + 1,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}})
+            })
+            .collect();
+        self.unpinned_raw(folder, flags, &requests, adjust)
+    }
+
+    /// As `unpinned`, sending each JSON-RPC request as it is.
+    pub fn unpinned_raw(
+        &self,
+        folder: &Path,
+        flags: &[&str],
+        requests: &[Value],
+        adjust: impl FnOnce(&mut Command),
+    ) -> Vec<Value> {
         let mut command = self.plain_command();
         command
             .arg("--json")
             .env("FILEPNT_HOME", self.config_dir())
             .env("FILEPNT_TEST_OS_HOME", self.0.join("os"))
+            // Jobs register here, never in this machine's scheduler.
+            .env("FILEPNT_TEST_SCHEDULER", self.scheduler_dir())
             .arg("--db")
             .arg(self.0.join("inventory.sqlite3"))
             .arg("mcp")
@@ -195,14 +226,8 @@ impl Fixture {
         let mut process = command.spawn().unwrap();
         {
             let mut stdin = process.stdin.take().unwrap();
-            for (id, (name, arguments)) in calls.iter().enumerate() {
-                writeln!(
-                    stdin,
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":id + 1,"method":"tools/call",
-                        "params":{"name":name,"arguments":arguments}})
-                )
-                .unwrap();
+            for request in requests {
+                writeln!(stdin, "{request}").unwrap();
             }
         }
         let output = process.wait_with_output().unwrap();
@@ -244,6 +269,15 @@ impl Fixture {
         assert!(output.status.success(), "{:?}", output);
     }
 }
+
+/// Tools that run a registered model, and so may spend (MCP-004).
+pub const SPENDING: [&str; 5] = [
+    "summarize_file",
+    "tag_file",
+    "classify_file",
+    "annotate_files",
+    "standardize_tags",
+];
 
 /// filepnt with JSON output, which these tests parse.
 /// The filepnt binary under test: only this helper starts it.

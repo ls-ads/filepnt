@@ -13,7 +13,9 @@
 //! path = C:\Program Files\poppler\bin\pdftotext.exe
 //!
 //! [folder C:/Users/me/Documents]
-//! allow = content annotate
+//! allow = content
+//! deny = apply
+//! budget_tokens = 50000
 //! ```
 //!
 //! Anything that grants trust (a private profile, a converter, a folder
@@ -36,8 +38,14 @@ use crate::{folders, models, policy};
 const FILE: &str = "config.ini";
 const LEGACY_REGISTRY: &str = "models.sqlite3";
 
+/// Powers on for every agent unless the person denies them, at launch with
+/// `--deny-NAME` or for a folder with `deny = NAME` (convention A20). `spend`
+/// is a registered model's run, the power `--allow-annotate` names.
+pub(crate) const DEFAULT_ON: &[&str] = &["apply", "prune", "schedule", "spend"];
+
 /// Powers an MCP server can be granted (convention 8), named as in
-/// `--allow-NAME`. Every one needs the per-user half (convention 8.3).
+/// `--allow-NAME`. Those not on by default need the per-user half
+/// (convention 8.3).
 pub(crate) const POWERS: &[&str] = &[
     "content",
     "annotate",
@@ -69,6 +77,18 @@ pub(crate) struct Folder {
     /// Absolute, forward slashes, no `\\?\` prefix.
     pub folder: String,
     pub allow: Vec<String>,
+    /// Default-on powers the person turned off for this folder (A20).
+    pub deny: Vec<String>,
+    /// The most tokens one agent's model run may use here, a ceiling no
+    /// agent can raise (A20).
+    pub budget_tokens: Option<u64>,
+}
+
+/// A denied power by its one name: `annotate` and `spend` are the same.
+fn deny_name(power: &str) -> Option<&'static str> {
+    let power = power.trim().trim_start_matches("--deny-");
+    let power = if power == "annotate" { "spend" } else { power };
+    DEFAULT_ON.iter().copied().find(|known| *known == power)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -210,6 +230,47 @@ impl Config {
                 .iter()
                 .filter(|power| earlier.is_none_or(|earlier| !earlier.allow.contains(power)))
                 .collect();
+            let lifted: Vec<&String> = earlier
+                .map(|earlier| {
+                    earlier
+                        .deny
+                        .iter()
+                        .filter(|power| !folder.deny.contains(power))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raised = earlier.is_some_and(|earlier| {
+                earlier
+                    .budget_tokens
+                    .is_some_and(|before| folder.budget_tokens.is_none_or(|after| after > before))
+            });
+            if !lifted.is_empty() || raised {
+                let name = folder
+                    .folder
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&folder.folder)
+                    .to_owned();
+                let mut what = Vec::new();
+                if !lifted.is_empty() {
+                    what.push(format!(
+                        "turn {} back on",
+                        lifted
+                            .iter()
+                            .map(|power| power.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if raised {
+                    what.push("raise or remove its token budget".to_owned());
+                }
+                grants.push((
+                    name,
+                    format!("Let agents {} on {}?", what.join(" and "), folder.folder),
+                ));
+            }
             if !added.is_empty() {
                 let name = folder
                     .folder
@@ -326,6 +387,8 @@ pub(crate) fn parse(text: &str) -> Result<Config> {
                     config.folders.push(Folder {
                         folder: name,
                         allow: Vec::new(),
+                        deny: Vec::new(),
+                        budget_tokens: None,
                     });
                     Section::Folder(config.folders.len() - 1)
                 }
@@ -381,7 +444,30 @@ pub(crate) fn parse(text: &str) -> Result<Config> {
                         }
                     }
                 }
-                other => bail!("line {number}: `{other}` is not a folder setting; use allow"),
+                "deny" => {
+                    for power in value.split([' ', ',']).filter(|power| !power.is_empty()) {
+                        let power = deny_name(power).with_context(|| {
+                            format!(
+                                "line {number}: `{power}` is not a power that is on by default; use {}",
+                                DEFAULT_ON.join(", ")
+                            )
+                        })?;
+                        let deny = &mut config.folders[*index].deny;
+                        if !deny.iter().any(|existing| existing == power) {
+                            deny.push(power.to_owned());
+                        }
+                    }
+                }
+                "budget_tokens" => {
+                    let budget: u64 = value.parse().with_context(|| {
+                        format!("line {number}: budget_tokens must be a whole number")
+                    })?;
+                    crate::limits::check("budget_tokens", budget, 1, crate::limits::BUDGET_TOKENS)?;
+                    config.folders[*index].budget_tokens = Some(budget);
+                }
+                other => bail!(
+                    "line {number}: `{other}` is not a folder setting; use allow, deny or budget_tokens"
+                ),
             },
         }
     }
@@ -429,6 +515,12 @@ pub(crate) fn render(config: &Config) -> String {
             folder.folder,
             folder.allow.join(" ")
         ));
+        if !folder.deny.is_empty() {
+            text.push_str(&format!("deny = {}\n", folder.deny.join(" ")));
+        }
+        if let Some(budget) = folder.budget_tokens {
+            text.push_str(&format!("budget_tokens = {budget}\n"));
+        }
     }
     text
 }
@@ -538,17 +630,10 @@ fn save_confirmed(before: &Config, after: &Config) -> Result<()> {
     save(after)
 }
 
-/// Granted launch powers this folder's allowance lacks (convention 8.3).
-/// Allowances are read only from the file in the folder the operating system
-/// reports, whatever FILEPNT_HOME, APPDATA, HOME or XDG_CONFIG_HOME say
-/// (convention 8.9). Returns the powers missing and the file read.
-/// The powers the person allows for `root` in the per-user configuration,
-/// or None when it has no entry there (A19).
-pub(crate) fn allowance(root: &Path) -> Result<Option<Vec<String>>> {
-    Ok(allowance_in(root)?.0)
-}
-
-fn allowance_in(root: &Path) -> Result<(Option<Vec<String>>, PathBuf)> {
+/// The person's entry for `root` in the per-user configuration, or None
+/// when it has none there (A19). Read only from the file in the folder the
+/// operating system reports, whatever FILEPNT_HOME says (convention 8.9).
+pub(crate) fn allowance(root: &Path) -> Result<Option<Folder>> {
     let file = folders::os_config_dir()
         .context("cannot ask the operating system for the per-user config folder, so no allowance is honoured")?
         .join(FILE);
@@ -557,19 +642,7 @@ fn allowance_in(root: &Path) -> Result<(Option<Vec<String>>, PathBuf)> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
     };
-    let allowed = config.folder(root).map(|folder| folder.allow.clone());
-    Ok((allowed, file))
-}
-
-pub(crate) fn missing_allowances(root: &Path, granted: &[&str]) -> Result<(Vec<String>, PathBuf)> {
-    let (allowed, file) = allowance_in(root)?;
-    let allowed = allowed.unwrap_or_default();
-    let missing = granted
-        .iter()
-        .filter(|power| !allowed.iter().any(|allowed| allowed == *power))
-        .map(|power| power.to_string())
-        .collect();
-    Ok((missing, file))
+    Ok(config.folder(root).cloned())
 }
 
 /// Problems with the configuration; names profiles and counts, never keys.
@@ -632,7 +705,8 @@ fn model_json(model: &Model) -> Value {
 }
 
 fn folder_json(folder: &Folder) -> Value {
-    json!({"folder":folder.folder,"allow":folder.allow})
+    json!({"folder":folder.folder,"allow":folder.allow,"deny":folder.deny,
+        "budget_tokens":folder.budget_tokens})
 }
 
 pub(crate) fn list() -> Result<Value> {
@@ -817,36 +891,98 @@ pub(crate) fn set_converter(name: &str, path: &Path) -> Result<Value> {
     Ok(json!({"name":name,"path":path}))
 }
 
-/// Set the powers agents may use on `folder` when granted them at launch.
-pub(crate) fn set_folder(folder: &Path, allow: &[String]) -> Result<Value> {
+/// What the person sets for `folder` at a terminal: the powers agents may
+/// use there when granted them at launch (`allow`), the default-on powers
+/// turned off there (`deny`), and the token ceiling of one agent's model run
+/// (`budget`, a number or `none`). What is not given stays as it was.
+pub(crate) fn set_folder(
+    folder: &Path,
+    allow: Option<&[String]>,
+    deny: Option<&[String]>,
+    budget: Option<&str>,
+) -> Result<Value> {
     ensure!(folder.is_dir(), "{} is not a folder", folder.display());
-    let mut powers: Vec<String> = Vec::new();
-    for power in allow.iter().flat_map(|power| power.split([',', ' '])) {
-        let power = power.trim().trim_start_matches("--allow-");
-        if power.is_empty() || power == "none" {
-            continue;
+    let words = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .flat_map(|power| power.split([',', ' ']))
+            .map(|power| power.trim().to_owned())
+            .filter(|power| !power.is_empty() && power != "none")
+            .collect()
+    };
+    let allow = match allow {
+        Some(list) => {
+            let mut powers: Vec<String> = Vec::new();
+            for power in words(list) {
+                let power = power.trim_start_matches("--allow-");
+                ensure!(
+                    POWERS.contains(&power),
+                    "`{power}` is not a power; use {}, or none",
+                    POWERS.join(", ")
+                );
+                if !powers.iter().any(|existing| existing == power) {
+                    powers.push(power.to_owned());
+                }
+            }
+            Some(powers)
         }
-        ensure!(
-            POWERS.contains(&power),
-            "`{power}` is not a power; use {}, or none",
-            POWERS.join(", ")
-        );
-        if !powers.iter().any(|existing| existing == power) {
-            powers.push(power.to_owned());
+        None => None,
+    };
+    let deny = match deny {
+        Some(list) => {
+            let mut powers: Vec<String> = Vec::new();
+            for power in words(list) {
+                let power = deny_name(&power).with_context(|| {
+                    format!(
+                        "`{power}` is not a power that is on by default; use {}, or none",
+                        DEFAULT_ON.join(", ")
+                    )
+                })?;
+                if !powers.iter().any(|existing| existing == power) {
+                    powers.push(power.to_owned());
+                }
+            }
+            Some(powers)
         }
-    }
+        None => None,
+    };
+    let budget = match budget.map(str::trim) {
+        None => None,
+        Some("none") => Some(None),
+        Some(text) => {
+            let budget: u64 = text
+                .parse()
+                .context("--budget-tokens takes a whole number of tokens, or none")?;
+            crate::limits::check("budget_tokens", budget, 1, crate::limits::BUDGET_TOKENS)?;
+            Some(Some(budget))
+        }
+    };
     let key = folder_key(folder);
     let before = load()?;
     let mut after = before.clone();
-    after.folders.retain(|entry| !same_key(&entry.folder, &key));
-    if !powers.is_empty() {
-        after.folders.push(Folder {
-            folder: key.clone(),
-            allow: powers.clone(),
-        });
+    let mut entry = before.folder(folder).cloned().unwrap_or_else(|| Folder {
+        folder: key.clone(),
+        allow: Vec::new(),
+        deny: Vec::new(),
+        budget_tokens: None,
+    });
+    if let Some(allow) = allow {
+        entry.allow = allow;
     }
+    if let Some(deny) = deny {
+        entry.deny = deny;
+    }
+    if let Some(budget) = budget {
+        entry.budget_tokens = budget;
+    }
+    after
+        .folders
+        .retain(|existing| !same_key(&existing.folder, &key));
+    // An entry with nothing set is still the person's: it lets a call name
+    // this folder from another session (A19). `config remove` drops it.
+    after.folders.push(entry.clone());
     save_confirmed(&before, &after)?;
-    Ok(json!({"folder":key,"allow":powers}))
+    Ok(json!({"folder":key,"allow":entry.allow,"deny":entry.deny,
+        "budget_tokens":entry.budget_tokens}))
 }
 
 pub(crate) fn remove(name: &str, yes: bool) -> Result<Value> {

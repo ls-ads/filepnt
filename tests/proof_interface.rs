@@ -445,7 +445,7 @@ fn env_names_without_its_flag_is_refused_naming_it() {
     );
     assert_eq!(
         text,
-        "`env_names` needs --allow-env-names, which the person grants when starting `filepnt mcp` and allows for this folder with `filepnt config set`"
+        "`env_names` needs --allow-env-names, which the person grants when starting `filepnt mcp` and allows for this folder with `filepnt config set`; here, --allow-env-names was not given at launch"
     );
     assert!(!text.contains("NAME_ONE"));
     let granted = agent(
@@ -565,10 +565,15 @@ fn model_runs_need_annotate_and_history_needs_no_power() {
         ("classify_file", json!({"file_id":1,"model":"fake"})),
         ("annotate_files", json!({"model":"fake"})),
     ] {
-        // Content alone is not the power to run a model.
-        let text = refused(&fixture, &["--allow-content"], name, arguments);
+        // A model run is on unless the person denies spending (MCP-004).
+        let text = refused(
+            &fixture,
+            &["--allow-content", "--deny-spend"],
+            name,
+            arguments,
+        );
         assert!(
-            text.contains(&format!("`{name}` needs --allow-annotate")),
+            text.contains(&format!("`{name}` is off here: denied with --deny-spend")),
             "{text}"
         );
     }

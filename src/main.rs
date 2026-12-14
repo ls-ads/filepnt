@@ -86,21 +86,33 @@ struct Powers {
     /// Let the agent receive and submit file content: extracts, caller-mode tasks, and summaries, tags and flags.
     #[arg(long)]
     allow_content: bool,
-    /// Let the agent have a registered model annotate files and standardize tags.
-    #[arg(long)]
+    /// On by default: a registered model annotates files and standardizes tags. Accepted, changes nothing.
+    #[arg(long, hide = true)]
     allow_annotate: bool,
-    /// Let the agent delete old ledger history (each call still needs confirm: true).
-    #[arg(long)]
+    /// On by default: deleting old ledger history. Accepted, changes nothing.
+    #[arg(long, hide = true)]
     allow_prune: bool,
     /// Allow explicit JPEG samples in MCP content results.
     #[arg(long, requires = "allow_content")]
     allow_vision: bool,
-    /// Let the MCP process apply reviewed move plans.
-    #[arg(long)]
+    /// On by default: applying reviewed move plans. Accepted, changes nothing.
+    #[arg(long, hide = true)]
     allow_apply: bool,
-    /// Let the MCP process add or remove scheduled jobs.
-    #[arg(long)]
+    /// On by default: adding and removing scheduled jobs. Accepted, changes nothing.
+    #[arg(long, hide = true)]
     allow_schedule: bool,
+    /// Turn off model runs, which may cost money (on by default; each run still takes confirm: true).
+    #[arg(long, alias = "deny-annotate")]
+    deny_spend: bool,
+    /// Turn off applying move plans (on by default).
+    #[arg(long, conflicts_with = "allow_apply")]
+    deny_apply: bool,
+    /// Turn off pruning ledger history (on by default; each call still takes confirm: true).
+    #[arg(long, conflicts_with = "allow_prune")]
+    deny_prune: bool,
+    /// Turn off adding and removing scheduled jobs (on by default).
+    #[arg(long, conflicts_with = "allow_schedule")]
+    deny_schedule: bool,
 }
 
 impl Powers {
@@ -113,10 +125,24 @@ impl Powers {
             (self.allow_vision, "--allow-vision"),
             (self.allow_apply, "--allow-apply"),
             (self.allow_schedule, "--allow-schedule"),
+            (self.deny_spend, "--deny-spend"),
+            (self.deny_apply, "--deny-apply"),
+            (self.deny_prune, "--deny-prune"),
+            (self.deny_schedule, "--deny-schedule"),
         ]
         .into_iter()
         .filter_map(|(granted, flag)| granted.then_some(flag))
         .collect()
+    }
+
+    /// The powers given that need the person's allowance for a folder:
+    /// the rest are on by default (A20).
+    fn granted(&self) -> Vec<&'static str> {
+        self.flags()
+            .into_iter()
+            .filter_map(|flag| flag.strip_prefix("--allow-"))
+            .filter(|power| ["content", "env-names", "vision"].contains(power))
+            .collect()
     }
 }
 
@@ -438,6 +464,8 @@ struct FileArgs {
     file_id: Option<PathBuf>,
 }
 
+// Parsed once per run, so the size of its largest variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Show where the configuration and data live, and whether the configuration is trusted.
@@ -448,7 +476,7 @@ enum ConfigAction {
     Show { name: String },
     /// Create or change a model profile, converter or folder allowance; grants ask you to type its name.
     #[command(
-        after_help = "Examples:\n  filepnt config set local --endpoint http://127.0.0.1:8000/v1 --model MODEL_ID --key-env MODEL_API_KEY\n  filepnt config set pdftotext --path /usr/bin/pdftotext\n  filepnt config set ~/Documents --allow content,annotate"
+        after_help = "Examples:\n  filepnt config set local --endpoint http://127.0.0.1:8000/v1 --model MODEL_ID --key-env MODEL_API_KEY\n  filepnt config set pdftotext --path /usr/bin/pdftotext\n  filepnt config set ~/Documents --allow content\n  filepnt config set ~/Documents --deny apply --budget-tokens 50000"
     )]
     Set {
         /// Profile name, converter name (pdftotext or tesseract), or folder.
@@ -474,9 +502,15 @@ enum ConfigAction {
         /// Absolute path to the converter executable.
         #[arg(long, conflicts_with = "allow")]
         path: Option<PathBuf>,
-        /// Powers agents may use on this folder when granted them at launch: content, annotate, env-names, prune, vision, apply, schedule, or none.
+        /// Powers agents may use on this folder when granted them at launch: content, env-names, vision, or none.
         #[arg(long, value_delimiter = ',')]
         allow: Option<Vec<String>>,
+        /// Powers on by default to turn off for agents on this folder: spend, apply, prune, schedule, or none.
+        #[arg(long, value_delimiter = ',', conflicts_with_all = ["endpoint", "model", "key_env", "env_file", "private", "public", "path"])]
+        deny: Option<Vec<String>>,
+        /// The most tokens one agent's model run may use on this folder, a ceiling no agent can raise; none removes it.
+        #[arg(long, conflicts_with_all = ["endpoint", "model", "key_env", "env_file", "private", "public", "path"])]
+        budget_tokens: Option<String>,
     },
     /// Remove a model profile, converter or folder allowance.
     Remove {
@@ -925,12 +959,14 @@ fn install_snippet(
         None => None,
     };
     command.extend(powers.flags().into_iter().map(str::to_owned));
-    let granted = powers.flags();
-    let powers_list = granted
-        .iter()
-        .map(|flag| flag.trim_start_matches("--allow-"))
-        .collect::<Vec<_>>()
-        .join(",");
+    // Only the powers that need the person's allowance; the rest are on by
+    // default (A20).
+    let granted: Vec<String> = powers
+        .granted()
+        .into_iter()
+        .map(|power| format!("--allow-{power}"))
+        .collect();
+    let powers_list = powers.granted().join(",");
     let allowance = (!granted.is_empty()).then(|| match &root {
         Some(root) => format!(
             "filepnt config set {} --allow {powers_list}",
@@ -943,7 +979,7 @@ fn install_snippet(
         }
     });
     let note = if granted.is_empty() {
-        "starts with no powers: the agent can read metadata and plan, but not read content or write; add --allow-* flags to `filepnt install` to grant them".to_owned()
+        "organizing, pruning, scheduling and model runs (which may cost money) are on; file content is not: add --allow-content to `filepnt install` to grant it, or --deny-* to turn a power off".to_owned()
     } else if root.is_none() {
         format!(
             "grants at most {} in each folder, and only what you allow for that folder",
@@ -1050,11 +1086,7 @@ fn install_run(
     powers: Powers,
     snippet: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let granted: Vec<String> = powers
-        .flags()
-        .iter()
-        .map(|flag| flag.trim_start_matches("--allow-").to_owned())
-        .collect();
+    let granted: Vec<String> = powers.granted().into_iter().map(str::to_owned).collect();
     let opencode = match root {
         Some(_) => std::env::current_dir()
             .context("find the current folder")?
@@ -1084,7 +1116,7 @@ fn install_run(
         );
     }
     let allowance = match root {
-        Some(root) if !granted.is_empty() => config::set_folder(root, &granted)?,
+        Some(root) if !granted.is_empty() => config::set_folder(root, Some(&granted), None, None)?,
         _ => serde_json::Value::Null,
     };
     match client {
@@ -1158,15 +1190,15 @@ fn install_run(
     }
 }
 
-fn mcp_permissions(powers: Powers) -> mcp::Permissions {
-    mcp::Permissions {
-        env_names: powers.allow_env_names,
+fn mcp_launch(powers: Powers) -> mcp::Launch {
+    mcp::Launch {
         content: powers.allow_content,
-        annotate: powers.allow_annotate,
-        prune: powers.allow_prune,
+        env_names: powers.allow_env_names,
         vision: powers.allow_vision,
-        apply: powers.allow_apply,
-        schedule: powers.allow_schedule,
+        deny_spend: powers.deny_spend,
+        deny_apply: powers.deny_apply,
+        deny_prune: powers.deny_prune,
+        deny_schedule: powers.deny_schedule,
     }
 }
 
@@ -1180,7 +1212,7 @@ fn serve_unpinned(db: Option<PathBuf>, adapters: Option<PathBuf>, powers: Powers
         Some(path) => path,
         None => folders::data_dir()?.join("inventory.sqlite3"),
     };
-    let launch = mcp_permissions(powers);
+    let launch = mcp_launch(powers);
     if let Some(path) = &adapters {
         policy::check_config_path(path)?;
     }
@@ -1197,13 +1229,12 @@ fn serve_unpinned(db: Option<PathBuf>, adapters: Option<PathBuf>, powers: Powers
             if let Some(path) = &adapters {
                 inventory.adapters = content::load_adapters(path)?;
             }
-            let allowed = config::allowance(&root)?.unwrap_or_default();
-            let private = policy::private_root(&root)?.is_some();
-            (inventory, launch.within(&allowed, private))
+            let permissions = launch.powers(&root)?;
+            (inventory, permissions)
         }
         None => (
             inventory::Inventory::unserved(&database)?,
-            launch.within(&[], true),
+            mcp::Permissions::none(),
         ),
     };
     mcp::serve(&mut inventory, permissions)
@@ -1432,9 +1463,16 @@ fn run() -> Result<()> {
                 public,
                 path,
                 allow,
+                deny,
+                budget_tokens,
             } => {
-                if let Some(allow) = allow {
-                    config::set_folder(Path::new(name), allow)?
+                if allow.is_some() || deny.is_some() || budget_tokens.is_some() {
+                    config::set_folder(
+                        Path::new(name),
+                        allow.as_deref(),
+                        deny.as_deref(),
+                        budget_tokens.as_deref(),
+                    )?
                 } else if let Some(path) = path {
                     config::set_converter(name, path)?
                 } else {
@@ -1480,7 +1518,6 @@ fn run() -> Result<()> {
         inventory::Inventory::open(&db, &root)?
     };
     let actor = command_line_actor();
-    let private_root = policy::private_root(inventory.root())?;
     if let Some(path) = &args.adapters {
         policy::check_config_path(path)?;
         inventory.adapters = content::load_adapters(path)?;
@@ -1651,72 +1688,18 @@ fn run() -> Result<()> {
         },
         Command::RunJob { job_id } => inventory.run_job(&job_id)?,
         Command::View { .. } => return tui::run(&inventory),
-        Command::Mcp {
-            powers:
-                powers @ Powers {
-                    allow_env_names,
-                    allow_content,
-                    allow_annotate,
-                    allow_prune,
-                    allow_vision,
-                    allow_apply,
-                    allow_schedule,
-                },
-            ..
-        } => {
-            // A grant is never silently dropped (convention 8.5): no power opens a private folder.
-            if let Some(private) = &private_root
-                && (allow_content || allow_env_names)
-            {
-                bail!(
-                    "{} is private, so --allow-content and --allow-env-names cannot apply; start the server without them",
-                    private.display()
-                );
-            }
-            // The per-user half of every grant (convention 8.3).
-            let granted: Vec<&str> = powers
-                .flags()
-                .into_iter()
-                .map(|flag| flag.trim_start_matches("--allow-"))
-                .collect();
-            let (missing, file) = config::missing_allowances(inventory.root(), &granted)?;
-            if !missing.is_empty() {
-                let folder = config::folder_key(inventory.root());
-                let why = if config::trusted()? {
-                    String::new()
-                } else {
-                    " without FILEPNT_HOME, which relocates files but is never read for allowances"
-                        .to_owned()
-                };
-                bail!(
-                    "{} granted at launch, but {folder} does not allow {} in {}; run `filepnt config set {folder} --allow {}` in a terminal{why}",
-                    missing
-                        .iter()
-                        .map(|power| format!("--allow-{power}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    missing.join(", "),
-                    file.display(),
-                    missing.join(",")
-                );
-            }
+        Command::Mcp { powers, .. } => {
+            // A power this folder withholds never stops the server: it is
+            // withheld, and the instructions and every refused call say why
+            // (A19, A20).
+            let launch = mcp_launch(powers);
+            let permissions = launch.powers(inventory.root())?;
             mcp::set_reach(mcp::Reach {
                 database: db.clone(),
-                launch: mcp_permissions(powers),
+                launch,
                 adapters: args.adapters.clone(),
             });
-            return mcp::serve(
-                &mut inventory,
-                mcp::Permissions {
-                    env_names: allow_env_names,
-                    content: allow_content,
-                    annotate: allow_annotate,
-                    prune: allow_prune,
-                    vision: allow_vision,
-                    apply: allow_apply,
-                    schedule: allow_schedule,
-                },
-            );
+            return mcp::serve(&mut inventory, permissions);
         }
     };
     // Work that failed for some items failed (convention 6.4); the rest is
@@ -1844,6 +1827,13 @@ mod tests {
         "classify_file: cli yes",
         "annotate_files: cli plan",
         "annotate_files: cli yes",
+        // An agent's model run may cost money, so it says so each time; the
+        // person at a terminal is not asked (A20).
+        "summarize_file: mcp confirm",
+        "tag_file: mcp confirm",
+        "classify_file: mcp confirm",
+        "annotate_files: mcp confirm",
+        "standardize_tags: mcp confirm",
     ];
 
     fn cli_arguments(command: &clap::Command) -> BTreeSet<String> {

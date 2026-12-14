@@ -2,7 +2,7 @@
 
 filepnt keeps an inventory of your folders and follows their history: what is there, what changed, what each file holds. Use it from your terminal, or through your agent. Built with Rust and SQLite.
 
-Status: early, no release yet.
+Status: alpha.
 
 Part of datapnt, with [modelpnt](https://github.com/ls-ads/modelpnt), [specpnt](https://github.com/ls-ads/specpnt), [gridpnt](https://github.com/ls-ads/gridpnt) and [storypnt](https://github.com/ls-ads/storypnt).
 
@@ -53,7 +53,7 @@ filepnt file annotate ./sample --model local --pending --budget-tokens 50000
 filepnt tag standardize ./sample --model local
 ```
 
-Keys are read from the environment or a dotenv file, never stored. A folder marked with `filepnt folder private` is read only by a profile you mark private at a terminal. Its annotations stay inside that folder. See [Model profiles](docs/model-profiles.md) and [Private folders](docs/private-folders.md).
+Keys are read from the environment or a dotenv file, never stored. A folder marked with `filepnt folder private` is read only by a profile you mark private, and keeps its annotations inside. See [Model profiles](docs/model-profiles.md) and [Private folders](docs/private-folders.md).
 
 ## For agents
 
@@ -63,21 +63,15 @@ Add filepnt once, for every session:
 filepnt install mcp-claude-code --allow-content --run
 ```
 
-Each session then gets the indexed folder it is in. `install mcp-opencode` does the same for OpenCode. Without a power, an agent sees paths, kinds, statuses and counts. Each power needs its launch flag and an allowance you type for that folder, such as `filepnt config set ./sample --allow content`:
+Each session works on the indexed folder it was started in; `install mcp-opencode` does the same for OpenCode. From the start an agent can organize files, prune the ledger, schedule scans, write its own annotations and run your registered models. A model run may cost money, so each takes `confirm: true`; `filepnt config set ./sample --budget-tokens 50000` caps a folder, and with no budget there is no ceiling. `--deny-spend`, `--deny-apply`, `--deny-prune` or `--deny-schedule` at launch, or `config set ./sample --deny spend`, turns a power off.
 
-- `--allow-content`: read extracts, see summaries and tags, search by them, and save annotations.
-- `--allow-annotate`: have your registered model annotate files and standardize tags.
-- `--allow-vision`: include image samples for a vision-capable model.
-- `--allow-apply`: apply and revert organization plans.
-- `--allow-schedule`: add and remove scheduled jobs.
-- `--allow-prune`: prune the ledger.
-- `--allow-env-names`: list variable names in a chosen `.env` file.
+File text, summaries and tags need `--allow-content` at launch and, for each folder, `filepnt config set ./sample --allow content`. `--allow-vision` and `--allow-env-names` work the same way.
 
 The command line and the MCP server offer the same operations: `filepnt tools` lists them as `tools/list` does. See [MCP clients](docs/mcp.md).
 
 ## Security and privacy
 
-filepnt keeps credential files out of extraction and refuses any extract that looks like it holds a secret. Private folders keep their annotations in their own store, which only a private profile reads. An agent gets only what its powers allow, and cannot overwrite a field you wrote by hand. The MCP server is the boundary: an agent with a shell running as you can read your files directly, whatever filepnt does. See [SECURITY.md](SECURITY.md).
+filepnt keeps credential files out of extraction and refuses any extract that looks like it holds a secret. Private folders stay closed to every agent. An agent has every power but content from the start, including model runs, which take `confirm: true` and stop at a folder's budget; with no budget set there is no ceiling. It cannot overwrite a field you wrote by hand. The MCP server is the boundary: an agent with a shell running as you can read your files directly, whatever filepnt does. See [SECURITY.md](SECURITY.md).
 
 ## Documentation
 

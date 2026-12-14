@@ -223,6 +223,17 @@ fn mcp_session(
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    // These agents confirm each run of a registered model (MCP-004).
+    let calls: Vec<(&str, Value)> = calls
+        .iter()
+        .map(|(name, arguments)| {
+            let mut arguments = arguments.clone();
+            if SPENDING.contains(name) && arguments["model"] != "caller" {
+                arguments["confirm"] = json!(true);
+            }
+            (*name, arguments)
+        })
+        .collect();
     {
         let mut stdin = server.stdin.take().unwrap();
         writeln!(

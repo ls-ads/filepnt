@@ -112,11 +112,14 @@ fn powers_are_the_served_folders_allowance_under_the_launch_flags() {
     let ungranted = read(&fixture.path("sub"), &[], "sub/mine.txt");
     assert!(is_error(&ungranted), "{ungranted}");
     assert!(text(&ungranted).contains("--allow-content"), "{ungranted}");
-    // Granted but this folder allows nothing: the no-power answer, and the
-    // server still starts.
+    // Granted but this folder allows nothing: content is withheld, naming
+    // the line the person runs, and the server still starts (MCP-004).
     let unallowed = read(&other, &["--allow-content"], "deep/theirs.txt");
     assert!(is_error(&unallowed), "{unallowed}");
-    assert_eq!(text(&unallowed), text(&ungranted).replace("mine", "theirs"));
+    assert!(
+        text(&unallowed).contains("`filepnt config set FOLDER --allow content`"),
+        "{unallowed}"
+    );
     assert!(!text(&unallowed).contains("a note in other"), "{unallowed}");
 }
 

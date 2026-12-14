@@ -1,6 +1,6 @@
 # Security model and known limits
 
-Filepnt keeps a local inventory of a folder and serves it to agents over MCP. The person runs the command line. An agent gets only what the powers granted at `filepnt mcp` start allow, and only where the folder's entry in the per-user config allows the same power.
+Filepnt keeps a local inventory of a folder and serves it to agents over MCP. The person runs the command line. An agent has the default powers (organizing, pruning, scheduling, its own annotations and model runs) unless the person denies them at `filepnt mcp` start or in the folder's entry in the per-user config. File content, image samples and dotenv variable names need both the launch flag and the folder's allowance. A model run may cost money: each takes `confirm: true`, and the folder's `budget_tokens` is a ceiling no agent can raise; with none set there is no ceiling.
 
 ## Who counts as the person
 
@@ -22,7 +22,7 @@ An agent's or a script's run decides what it may not replace before it sends any
 
 Known limit: a file kept this way is never sent, so its answer comes back sooner than a sent one, and it succeeds when the model's endpoint is down where a sent file fails. An agent that times its calls or watches the endpoint can tell the two apart.
 
-An agent granted `--allow-annotate` without `--allow-content` can have file text sent to the person's own registered model on a loopback endpoint, and gets back only statuses and counts, never the text or what the model said.
+An agent without `--allow-content` can have file text sent to the person's own registered model on a loopback endpoint, and gets back only statuses and counts, never the text or what the model said.
 
 An annotation field with no recorded author was written before authors were kept. It counts as the person's until the person replaces it.
 

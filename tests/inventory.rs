@@ -1511,14 +1511,25 @@ fn mcp_powers_are_refused_by_name_and_content_needs_a_grant() {
         "--allow-content",
     );
     refused(&[], "search", json!({"tag":"garden"}), "--allow-content");
+    // Default-on powers are refused only when the person denies them (MCP-004).
     refused(
-        &[],
+        &["--deny-spend"],
         "annotate_files",
         json!({"model":"some-profile"}),
-        "--allow-annotate",
+        "--deny-spend",
     );
-    refused(&[], "apply_plan", json!({"plan_id":1}), "--allow-apply");
-    refused(&[], "add_job", json!({"minutes":5}), "--allow-schedule");
+    refused(
+        &["--deny-apply"],
+        "apply_plan",
+        json!({"plan_id":1}),
+        "--deny-apply",
+    );
+    refused(
+        &["--deny-schedule"],
+        "add_job",
+        json!({"minutes":5}),
+        "--deny-schedule",
+    );
     refused(
         &["--allow-content"],
         "read_file",
@@ -1583,17 +1594,13 @@ fn mcp_powers_are_refused_by_name_and_content_needs_a_grant() {
         assert!(!output.contains(hidden), "{hidden} leaked: {output}");
     }
 
-    // No power opens a private folder: the server refuses to start rather than drop the grant.
+    // No power opens a private folder: the server starts, withholds the
+    // grant and says so, never dropping it silently (MCP-004).
     fs::create_dir(fixture.path(".filepnt-private")).unwrap();
-    let output = fixture
-        .command()
-        .args(["mcp", "--allow-content"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("filepnt: "));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("private"));
+    let response = fixture.mcp_response(&["--allow-content"], "read_file", json!({"file_id":1}));
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("this folder is private"), "{text}");
 }
 
 #[test]
@@ -1755,13 +1762,17 @@ fn tools_matches_mcp_and_check_reports_findings() {
     let over_mcp = fixture.mcp("check", json!({}));
     assert_eq!(over_mcp["findings"][0]["check"], "moves");
 
-    // prune over MCP needs its power and an explicit confirmation.
-    let refused = fixture.mcp_response(&[], "prune", json!({"keep_days":30,"confirm":true}));
+    // prune over MCP is on unless denied, and needs an explicit confirmation.
+    let refused = fixture.mcp_response(
+        &["--deny-prune"],
+        "prune",
+        json!({"keep_days":30,"confirm":true}),
+    );
     assert!(
         refused["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("--allow-prune")
+            .contains("--deny-prune")
     );
     let unconfirmed = fixture.mcp_response(
         &["--allow-prune"],
@@ -1879,7 +1890,13 @@ fn commands_come_first_and_the_folder_follows() {
     let claude: Value = serde_json::from_slice(&claude.stdout).unwrap();
     assert_eq!(claude["command"][5], "filepnt");
     assert_eq!(claude["command"][6], "mcp");
-    assert!(claude["powers"].as_str().unwrap().contains("no powers"));
+    // File content is the one power it says is not on (MCP-004).
+    assert!(
+        claude["powers"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-content")
+    );
 
     // Jobs are listed under job list, with job_id rows.
     let jobs = filepnt().args(["job", "list"]).arg(&root).output().unwrap();
@@ -2032,19 +2049,11 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
         "{grant:?}"
     );
 
-    // Without the allowance, mcp --allow-content refuses to start and names both halves.
-    let mcp = output(
-        fixture
-            .command()
-            .args(["mcp", "--allow-content"])
-            .stdin(Stdio::null()),
-    );
-    assert!(!mcp.status.success());
-    let message = String::from_utf8_lossy(&mcp.stderr);
-    assert!(
-        message.contains("--allow-content granted at launch"),
-        "{message}"
-    );
+    // Without the allowance, mcp --allow-content starts, withholds content
+    // and names the line the person runs (MCP-004).
+    let withheld = fixture.mcp_response(&["--allow-content"], "read_file", json!({"file_id":1}));
+    let message = withheld["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(withheld["result"]["isError"], true, "{withheld}");
     assert!(message.contains("--allow content"), "{message}");
 
     // With it, the server starts; narrowing back to none needs no confirmation.
@@ -2061,13 +2070,27 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
             .args(["--allow", "none"]),
     );
     assert!(narrowed.status.success(), "{narrowed:?}");
-    let mcp = output(
-        fixture
-            .command()
+    // One read_file through a server started by `command`: its answer.
+    let read_through = |mut command: std::process::Command| -> String {
+        let mut process = command
             .args(["mcp", "--allow-content"])
-            .stdin(Stdio::null()),
-    );
-    assert!(!mcp.status.success());
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            process.stdin.take().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"read_file","arguments":{"file_id":1}}})
+        )
+        .unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let narrowed = read_through(fixture.command());
+    assert!(narrowed.contains("--allow content"), "{narrowed}");
 
     // Decoy allowances planted through every variable a folder could come
     // from are not honoured (convention 8.9); the refusal names the file read.
@@ -2090,37 +2113,24 @@ fn config_sets_profiles_and_allowances_and_mcp_needs_both_halves() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("config.ini"), &allowance).unwrap();
     }
-    let mcp = output(
-        fixture
-            .command()
-            .env("FILEPNT_HOME", decoy.join("home"))
-            .home_in("APPDATA", decoy.join("appdata"))
-            .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
-            .home_in("HOME", decoy.join("unix"))
-            .args(["mcp", "--allow-content"])
-            .stdin(Stdio::null()),
-    );
-    assert!(!mcp.status.success(), "{mcp:?}");
-    let message = String::from_utf8_lossy(&mcp.stderr);
-    let real = fixture.config_dir().join("config.ini");
-    assert!(message.contains(&real.display().to_string()), "{message}");
-    assert!(message.contains("never read for allowances"), "{message}");
+    // Content stays withheld, naming the line the person runs (MCP-004).
+    let mut decoyed = fixture.command();
+    decoyed
+        .env("FILEPNT_HOME", decoy.join("home"))
+        .home_in("APPDATA", decoy.join("appdata"))
+        .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
+        .home_in("HOME", decoy.join("unix"));
+    let answer = read_through(decoyed);
+    assert!(answer.contains("--allow content"), "{answer}");
     // The CLI without FILEPNT_HOME also ignores APPDATA, HOME and XDG.
-    let mcp = output(
-        fixture
-            .command()
-            .env_remove("FILEPNT_HOME")
-            .home_in("APPDATA", decoy.join("appdata"))
-            .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
-            .home_in("HOME", decoy.join("unix"))
-            .args(["mcp", "--allow-content"])
-            .stdin(Stdio::null()),
-    );
-    assert!(!mcp.status.success(), "{mcp:?}");
-    assert!(
-        String::from_utf8_lossy(&mcp.stderr).contains(&real.display().to_string()),
-        "{mcp:?}"
-    );
+    let mut decoyed = fixture.command();
+    decoyed
+        .env_remove("FILEPNT_HOME")
+        .home_in("APPDATA", decoy.join("appdata"))
+        .home_in("XDG_CONFIG_HOME", decoy.join("xdg"))
+        .home_in("HOME", decoy.join("unix"));
+    let answer = read_through(decoyed);
+    assert!(answer.contains("--allow content"), "{answer}");
 
     // install prints the allowance next to the launch flags.
     let snippet = output(
@@ -2557,7 +2567,7 @@ fn lists_page_with_cursors_and_both_faces_share_limits() {
     let refused = fixture.mcp_response(&[], "read_file", json!({"file_id":1}));
     assert_eq!(
         refused["result"]["content"][0]["text"],
-        "`read_file` needs --allow-content, which the person grants when starting `filepnt mcp` and allows for this folder with `filepnt config set`",
+        "`read_file` needs --allow-content, which the person grants when starting `filepnt mcp` and allows for this folder with `filepnt config set`; here, --allow-content was not given at launch",
         "{refused}"
     );
     let unknown = fixture.mcp_response(&[], "no_such_tool", json!({}));
