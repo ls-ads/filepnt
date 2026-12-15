@@ -1,7 +1,7 @@
-//! MCP-005: one install command, the same in every datapnt tool. Without
-//! `--run` it prints the registration line, then the allowance line when
-//! content is asked for, and changes nothing; with `--run` it performs that
-//! line and nothing else. Every `claude` here is a stand-in in the sandbox's
+//! MCP-005: one install command, the same in every datapnt tool. It
+//! performs the registration line and nothing else; with `--print` it shows
+//! that line, then the allowance line when content is asked for, and
+//! changes nothing. Every `claude` here is a stand-in in the sandbox's
 //! own folder, and every home is the sandbox's: no test registers anything
 //! on the person's machine.
 
@@ -111,27 +111,99 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The lines a person pastes: those not starting with `#`.
+fn pasted(output: &Output) -> Vec<String> {
+    stdout(output)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn said(output: &Output) -> String {
+    stdout(output)
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn json_of(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+}
+
+/// The family's fields, exactly: no rename, no reshape (A21).
+fn check_shape(result: &Value) {
+    for field in [
+        "target",
+        "scope",
+        "line",
+        "command",
+        "allowance",
+        "status",
+        "existing",
+        "said",
+    ] {
+        assert!(result.get(field).is_some(), "{field}: {result}");
+    }
+    assert!(result["line"].is_string(), "{result}");
+    assert!(result["command"].is_array(), "{result}");
+    let words: Vec<&str> = result["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect();
+    if result["target"] == "mcp-claude-code" {
+        assert_eq!(
+            words.join(" "),
+            result["line"].as_str().unwrap(),
+            "{result}"
+        );
+    }
+    assert!(result["allowance"].is_string() || result["allowance"].is_null());
+    assert!(result["existing"].is_string() || result["existing"].is_null());
+    assert!(result["said"].is_string() || result["said"].is_null());
+    assert!(
+        ["printed", "registered", "unchanged", "replaced", "refused"]
+            .contains(&result["status"].as_str().unwrap()),
+        "{result}"
+    );
+}
+
 #[test]
-fn without_run_it_prints_the_line_and_the_allowance_line_and_changes_nothing() {
+fn print_shows_the_line_and_the_allowance_line_and_changes_nothing() {
     let sandbox = Sandbox::new();
     stand_in_claude(&sandbox.fixture, &sandbox.record);
     let config = sandbox.config();
-    let printed = sandbox.install(&["mcp-claude-code", "--allow-content"], false);
+    let printed = sandbox.install(&["mcp-claude-code", "--print", "--allow-content"], false);
     assert!(printed.status.success(), "{printed:?}");
-    let lines: Vec<String> = stdout(&printed).lines().map(str::to_owned).collect();
     assert_eq!(
-        lines,
+        pasted(&printed),
         [
             "claude mcp add --scope user filepnt -- filepnt mcp --allow-content",
             "filepnt config set FOLDER --allow content",
         ],
         "{printed:?}"
     );
-    // Without content there is only the one line.
-    let plain = sandbox.install(&["mcp-claude-code"], false);
+    assert!(!said(&printed).is_empty(), "{printed:?}");
+    let plain = sandbox.install(&["mcp-claude-code", "--print"], false);
     assert_eq!(
-        stdout(&plain).trim_end(),
-        "claude mcp add --scope user filepnt -- filepnt mcp"
+        pasted(&plain),
+        ["claude mcp add --scope user filepnt -- filepnt mcp"]
+    );
+    let json = json_of(&sandbox.install(&["mcp-claude-code", "--print", "--allow-content"], true));
+    check_shape(&json);
+    assert_eq!(json["status"], "printed");
+    assert_eq!(json["target"], "mcp-claude-code");
+    assert_eq!(json["scope"], "user");
+    assert_eq!(
+        json["allowance"],
+        "filepnt config set FOLDER --allow content"
+    );
+    assert!(
+        json["existing"].is_null() && json["said"].is_null(),
+        "{json}"
     );
     assert!(
         sandbox.calls().is_empty(),
@@ -147,6 +219,7 @@ fn launch_flags_pass_through_as_filepnt_mcp_spells_them() {
     let printed = sandbox.install(
         &[
             "mcp-claude-code",
+            "--print",
             "--deny-spend",
             "--deny-apply",
             "--allow-vision",
@@ -155,7 +228,8 @@ fn launch_flags_pass_through_as_filepnt_mcp_spells_them() {
         true,
     );
     assert!(printed.status.success(), "{printed:?}");
-    let result: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let result = json_of(&printed);
+    check_shape(&result);
     let line = result["line"].as_str().unwrap();
     assert!(
         line.starts_with("claude mcp add --scope user filepnt -- filepnt mcp "),
@@ -176,49 +250,85 @@ fn launch_flags_pass_through_as_filepnt_mcp_spells_them() {
 }
 
 #[test]
-fn run_performs_exactly_the_line_and_sets_no_allowance() {
+fn the_bare_command_performs_exactly_the_line_and_sets_no_allowance() {
     let sandbox = Sandbox::new();
     stand_in_claude(&sandbox.fixture, &sandbox.record);
-    let served = sandbox.fixture.0.join("served");
-    fs::create_dir_all(&served).unwrap();
     let config = sandbox.config();
-    // No terminal input at all: nothing is asked for.
-    let ran = sandbox.install(&["mcp-claude-code", "--allow-content", "--run"], false);
+    let ran = sandbox.install(&["mcp-claude-code", "--allow-content"], false);
     assert!(ran.status.success(), "{ran:?}");
     assert_eq!(
         sandbox.calls(),
         ["mcp add --scope user filepnt -- filepnt mcp --allow-content"]
     );
-    let said = stdout(&ran);
-    let first = said.lines().next().unwrap();
-    assert!(
-        first.contains("registered filepnt for Claude Code at user scope"),
-        "{said}"
+    assert_eq!(
+        pasted(&ran),
+        [
+            "claude mcp add --scope user filepnt -- filepnt mcp --allow-content",
+            "filepnt config set FOLDER --allow content",
+        ]
     );
     assert!(
-        said.contains("filepnt config set FOLDER --allow content"),
-        "{said}"
+        said(&ran).contains("Registered filepnt with Claude Code at user scope"),
+        "{ran:?}"
     );
     assert!(!stderr(&ran).contains("Type"), "{ran:?}");
     assert_eq!(sandbox.config(), config, "install wrote an allowance");
-    // A folder argument still pins the server, at the scope asked for.
-    let pinned = sandbox.install(
-        &[
-            "mcp-claude-code",
-            served.to_str().unwrap(),
-            "--run",
-            "--json",
-        ],
-        false,
+}
+
+#[test]
+fn run_is_still_accepted_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    stand_in_claude(&sandbox.fixture, &sandbox.record);
+    let ran = sandbox.install(&["mcp-claude-code", "--run"], true);
+    assert!(ran.status.success(), "{ran:?}");
+    let result = json_of(&ran);
+    check_shape(&result);
+    assert_eq!(result["status"], "registered");
+    assert_eq!(
+        sandbox.calls(),
+        ["mcp add --scope user filepnt -- filepnt mcp"]
     );
+    let help = sandbox.install(&["--help"], false);
+    assert!(!stdout(&help).contains("--run"), "{help:?}");
+    assert!(stdout(&help).contains("--print"), "{help:?}");
+}
+
+#[test]
+fn a_folder_registers_for_this_folder_unless_scope_user() {
+    let sandbox = Sandbox::new();
+    stand_in_claude(&sandbox.fixture, &sandbox.record);
+    let served = sandbox.fixture.0.join("served");
+    fs::create_dir_all(&served).unwrap();
+    let pinned = sandbox.install(&["mcp-claude-code", served.to_str().unwrap()], true);
     assert!(pinned.status.success(), "{pinned:?}");
+    let result = json_of(&pinned);
+    check_shape(&result);
+    assert_eq!(result["scope"], "project", "{result}");
     let call = sandbox.calls().pop().unwrap();
     assert!(
-        call.starts_with("mcp add --scope user filepnt -- filepnt mcp "),
+        call.starts_with("mcp add --scope project filepnt -- filepnt mcp "),
         "{call}"
     );
     assert!(call.ends_with("served"), "{call}");
-    assert_eq!(sandbox.config(), config);
+
+    let everywhere = sandbox.install(
+        &[
+            "mcp-claude-code",
+            served.to_str().unwrap(),
+            "--scope",
+            "user",
+            "--print",
+        ],
+        false,
+    );
+    assert!(everywhere.status.success(), "{everywhere:?}");
+    assert!(
+        said(&everywhere).contains("every session will serve"),
+        "{everywhere:?}"
+    );
+    assert!(
+        pasted(&everywhere)[0].starts_with("claude mcp add --scope user filepnt -- filepnt mcp ")
+    );
 }
 
 #[test]
@@ -232,24 +342,38 @@ fn an_identical_registration_changes_nothing_and_a_different_one_needs_replace()
         .to_string(),
     )
     .unwrap();
-    let same = sandbox.install(&["mcp-claude-code", "--allow-content", "--run"], true);
+    let same = sandbox.install(&["mcp-claude-code", "--allow-content"], true);
     assert!(same.status.success(), "{same:?}");
-    let result: Value = serde_json::from_slice(&same.stdout).unwrap();
+    let result = json_of(&same);
+    check_shape(&result);
     assert_eq!(result["status"], "unchanged", "{result}");
     assert!(sandbox.calls().is_empty(), "{:?}", sandbox.calls());
 
+    // --print notes a different one and still exits 0.
+    let looked = sandbox.install(&["mcp-claude-code", "--print"], true);
+    assert!(looked.status.success(), "{looked:?}");
+    let result = json_of(&looked);
+    assert_eq!(result["status"], "printed");
+    assert_eq!(
+        result["existing"], "filepnt mcp --allow-content",
+        "{result}"
+    );
+
     // A different one: both are shown, nothing runs.
-    let different = sandbox.install(&["mcp-claude-code", "--run"], false);
+    let different = sandbox.install(&["mcp-claude-code"], false);
     assert!(!different.status.success(), "{different:?}");
-    let said = stderr(&different);
-    assert!(said.contains("filepnt mcp --allow-content"), "{said}");
-    assert!(said.contains("--replace"), "{said}");
+    let text = said(&different);
+    assert!(text.contains("filepnt mcp --allow-content"), "{text}");
+    assert!(text.contains("--replace"), "{text}");
+    let refused = json_of(&sandbox.install(&["mcp-claude-code"], true));
+    check_shape(&refused);
+    assert_eq!(refused["status"], "refused");
     assert!(sandbox.calls().is_empty(), "{:?}", sandbox.calls());
 
     // --replace removes and adds at that scope only.
-    let replaced = sandbox.install(&["mcp-claude-code", "--run", "--replace"], true);
+    let replaced = sandbox.install(&["mcp-claude-code", "--replace"], true);
     assert!(replaced.status.success(), "{replaced:?}");
-    let result: Value = serde_json::from_slice(&replaced.stdout).unwrap();
+    let result = json_of(&replaced);
     assert_eq!(result["status"], "replaced", "{result}");
     assert_eq!(
         sandbox.calls(),
@@ -268,11 +392,11 @@ fn a_per_project_entry_that_takes_precedence_is_named_and_left_alone() {
     let text = json!({"mcpServers":{"filepnt":{"command":"filepnt","args":["mcp","/somewhere"]}}})
         .to_string();
     fs::write(&mcp_json, &text).unwrap();
-    let ran = sandbox.install(&["mcp-claude-code", "--run"], false);
+    let ran = sandbox.install(&["mcp-claude-code"], false);
     assert!(ran.status.success(), "{ran:?}");
-    let said = stderr(&ran);
-    assert!(said.contains(".mcp.json"), "{said}");
-    assert!(said.contains("takes precedence"), "{said}");
+    let text_said = said(&ran);
+    assert!(text_said.contains(".mcp.json"), "{text_said}");
+    assert!(text_said.contains("takes precedence"), "{text_said}");
     assert_eq!(fs::read_to_string(&mcp_json).unwrap(), text);
     assert_eq!(
         sandbox.calls(),
@@ -283,34 +407,32 @@ fn a_per_project_entry_that_takes_precedence_is_named_and_left_alone() {
 #[test]
 fn without_claude_it_says_so_prints_the_line_and_fails() {
     let sandbox = Sandbox::new();
-    let ran = sandbox.install(&["mcp-claude-code", "--run"], false);
+    let ran = sandbox.install(&["mcp-claude-code"], false);
     assert!(!ran.status.success(), "{ran:?}");
-    let said = format!("{}{}", stdout(&ran), stderr(&ran));
-    assert!(said.contains("`claude` was not found"), "{said}");
-    assert!(
-        said.contains("claude mcp add --scope user filepnt -- filepnt mcp"),
-        "{said}"
+    assert!(said(&ran).contains("`claude` was not found"), "{ran:?}");
+    assert_eq!(
+        pasted(&ran),
+        ["claude mcp add --scope user filepnt -- filepnt mcp"]
     );
 }
 
 #[test]
 fn opencode_takes_the_same_form() {
     let sandbox = Sandbox::new();
-    // User scope writes OpenCode's own configuration, project scope the
-    // project's; neither asks for anything.
-    let user = sandbox.install(&["mcp-opencode", "--allow-content", "--run"], true);
+    let user = sandbox.install(&["mcp-opencode", "--allow-content"], true);
     assert!(user.status.success(), "{user:?}");
-    let result: Value = serde_json::from_slice(&user.stdout).unwrap();
-    assert_eq!(result["status"], "added", "{result}");
+    let result = json_of(&user);
+    check_shape(&result);
+    assert_eq!(result["status"], "registered", "{result}");
     assert_eq!(result["scope"], "user", "{result}");
     let file = PathBuf::from(result["file"].as_str().unwrap());
     assert!(file.starts_with(sandbox.fixture.0.join("user")), "{result}");
-    let again = sandbox.install(&["mcp-opencode", "--allow-content", "--run"], true);
-    let result: Value = serde_json::from_slice(&again.stdout).unwrap();
-    assert_eq!(result["status"], "unchanged", "{result}");
-    let different = sandbox.install(&["mcp-opencode", "--run"], true);
+    let again = json_of(&sandbox.install(&["mcp-opencode", "--allow-content"], true));
+    assert_eq!(again["status"], "unchanged", "{again}");
+    let different = sandbox.install(&["mcp-opencode"], true);
     assert!(!different.status.success(), "{different:?}");
-    let project = sandbox.install(&["mcp-opencode", "--scope", "project", "--run"], true);
+    assert_eq!(json_of(&different)["status"], "refused");
+    let project = sandbox.install(&["mcp-opencode", "--scope", "project"], true);
     assert!(project.status.success(), "{project:?}");
     assert!(sandbox.project.join("opencode.json").exists());
 }

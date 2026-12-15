@@ -58,11 +58,11 @@ Keys are read from the environment or a dotenv file, never stored. A folder mark
 ## For agents
 
 ```sh
-filepnt install mcp-claude-code --run   # once per machine
-filepnt install mcp-claude-code --allow-content --run   # with file content
+filepnt install mcp-claude-code   # once per machine
+filepnt install mcp-claude-code --allow-content   # with file content
 ```
 
-Without `--run` it prints the `claude mcp add --scope user` line and changes nothing. Each session works on the indexed folder it was started in; `install mcp-opencode` does the same for OpenCode. From the start an agent can organize files, prune the ledger, schedule scans, write its own annotations and run your registered models. A model run may cost money, so each takes `confirm: true`; `filepnt config set ./sample --budget-tokens 50000` caps a folder, and with no budget there is no ceiling. `--deny-spend`, `--deny-apply`, `--deny-prune` or `--deny-schedule` at launch, or `config set ./sample --deny spend`, turns a power off.
+It runs `claude mcp add --scope user` and nothing else; `--print` shows the line and changes nothing. Each session works on the indexed folder it was started in; `install mcp-opencode` does the same for OpenCode. From the start an agent can organize files, prune the ledger, schedule scans, write its own annotations and run your registered models. A model run may cost money, so each takes `confirm: true`; `filepnt config set ./sample --budget-tokens 50000` caps a folder, and with no budget there is no ceiling. `--deny-spend`, `--deny-apply`, `--deny-prune` or `--deny-schedule` at launch, or `config set ./sample --deny spend`, turns a power off.
 
 File text, summaries and tags need `--allow-content` at launch and, for each folder, `filepnt config set ./sample --allow content`, the line install prints. `--allow-vision` and `--allow-env-names` work the same way.
 

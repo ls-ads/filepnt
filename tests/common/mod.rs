@@ -428,14 +428,16 @@ pub fn stand_ins(sandbox: &Path) -> PathBuf {
 /// filepnt with an environment that cannot reach the person's programs or
 /// settings, even by mistake: it starts from an empty environment, PATH
 /// holds only `sandbox/stand-ins`, and every home and app-data variable
-/// points into `sandbox`. A test that needs more sets it after this.
+/// points into `sandbox`, and it starts in `sandbox`, so nothing it writes
+/// in its current folder lands in the person's. A test that needs more sets
+/// it after this.
 pub fn filepnt_in(sandbox: &Path) -> Command {
     let user = sandbox.join("user");
     for folder in [stand_ins(sandbox), user.join("roaming"), user.join("local")] {
         fs::create_dir_all(folder).unwrap();
     }
     let mut command = Command::new(BINARY);
-    command.env_clear();
+    command.current_dir(sandbox).env_clear();
     for name in KEPT_VARIABLES {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);

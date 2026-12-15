@@ -236,7 +236,11 @@ fn install_without_a_folder_registers_once_for_the_person() {
     fs::create_dir_all(&project).unwrap();
     let config = fs::read_to_string(fixture.config_dir().join("config.ini")).unwrap();
     // Printed: user scope, and a launch line that names no folder.
-    let printed = install(&fixture, &project, &["mcp-claude-code", "--allow-content"]);
+    let printed = install(
+        &fixture,
+        &project,
+        &["mcp-claude-code", "--allow-content", "--print"],
+    );
     assert!(printed.status.success(), "{printed:?}");
     let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
     assert_eq!(
@@ -259,11 +263,7 @@ fn install_without_a_folder_registers_once_for_the_person() {
     // asked for or written, since registering grants nothing anywhere.
     let record = fixture.0.join("claude-args.txt");
     stand_in_claude(&fixture, &record);
-    let ran = install(
-        &fixture,
-        &project,
-        &["mcp-claude-code", "--allow-content", "--run"],
-    );
+    let ran = install(&fixture, &project, &["mcp-claude-code", "--allow-content"]);
     assert!(ran.status.success(), "{ran:?}");
     let recorded = fs::read_to_string(&record).unwrap();
     let words: Vec<&str> = recorded.split_whitespace().collect();
@@ -289,7 +289,7 @@ fn install_without_a_folder_registers_once_for_the_person() {
     );
     // OpenCode's form goes in the person's own OpenCode config, not the
     // project's.
-    let opencode = install(&fixture, &project, &["mcp-opencode", "--run"]);
+    let opencode = install(&fixture, &project, &["mcp-opencode"]);
     assert!(opencode.status.success(), "{opencode:?}");
     let written: Value = serde_json::from_slice(&opencode.stdout).unwrap();
     let file = Path::new(written["file"].as_str().unwrap());
@@ -311,7 +311,7 @@ fn install_scope_project_pins_the_current_folder() {
     let printed = install(
         &fixture,
         &project,
-        &["mcp-claude-code", "--scope", "project"],
+        &["mcp-claude-code", "--scope", "project", "--print"],
     );
     assert!(printed.status.success(), "{printed:?}");
     let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();

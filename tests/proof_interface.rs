@@ -909,14 +909,14 @@ fn install_run_finds_the_host_only_in_absolute_path_folders() {
             stand_ins(&fixture.0).as_path(),
         ],
     );
-    command
-        .args(["install", "mcp-claude-code"])
-        .arg(&served)
-        .arg("--run");
+    command.args(["install", "mcp-claude-code"]).arg(&served);
     let ran = typing(command, None);
     std::mem::forget(planted);
     assert!(!ran.status.success(), "{ran:?}");
-    assert!(stderr(&ran).contains("was not found on PATH"), "{ran:?}");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("was not found on PATH"),
+        "{ran:?}"
+    );
     assert!(!record.exists(), "a claude in the current folder ran");
 }
 
