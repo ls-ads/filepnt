@@ -276,17 +276,26 @@ fn the_bare_command_performs_exactly_the_line_and_sets_no_allowance() {
 }
 
 #[test]
-fn run_is_still_accepted_and_changes_nothing() {
+fn run_is_refused_like_any_unknown_flag() {
     let sandbox = Sandbox::new();
     stand_in_claude(&sandbox.fixture, &sandbox.record);
-    let ran = sandbox.install(&["mcp-claude-code", "--run"], true);
-    assert!(ran.status.success(), "{ran:?}");
-    let result = json_of(&ran);
-    check_shape(&result);
-    assert_eq!(result["status"], "registered");
-    assert_eq!(
-        sandbox.calls(),
-        ["mcp add --scope user filepnt -- filepnt mcp"]
+    for client in ["mcp-claude-code", "mcp-opencode"] {
+        let ran = sandbox.install(&[client, "--run"], false);
+        assert_eq!(ran.status.code(), Some(2), "{ran:?}");
+        assert!(
+            stderr(&ran).contains("unexpected argument '--run'"),
+            "{ran:?}"
+        );
+    }
+    assert!(sandbox.calls().is_empty(), "{:?}", sandbox.calls());
+    assert!(
+        !sandbox
+            .fixture
+            .0
+            .join("user")
+            .join("config")
+            .join("opencode")
+            .exists()
     );
     let help = sandbox.install(&["--help"], false);
     assert!(!stdout(&help).contains("--run"), "{help:?}");

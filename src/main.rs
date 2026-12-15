@@ -431,9 +431,6 @@ enum Command {
         /// Show the registration and the allowance line; change nothing.
         #[arg(long)]
         print: bool,
-        /// Accepted from earlier lines and ignored: install registers without it.
-        #[arg(long, hide = true)]
-        run: bool,
         /// Replace a different filepnt registration at that scope.
         #[arg(long)]
         replace: bool,
@@ -1571,7 +1568,6 @@ fn run() -> Result<()> {
         print,
         replace,
         scope,
-        ..
     } = &command
     {
         // A folder without --scope registers for this folder (A21).
