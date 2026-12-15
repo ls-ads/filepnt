@@ -877,65 +877,8 @@ fn stand_in_claude(fixture: &Fixture, record: &Path) {
     }
 }
 
-#[test]
-fn install_run_says_what_will_change_before_changing_it() {
-    let fixture = Fixture::new();
-    let served = fixture.0.join("served");
-    fs::create_dir(&served).unwrap();
-    let record = fixture.0.join("claude-args.txt");
-    stand_in_claude(&fixture, &record);
-    let install = |extra: &[&str]| {
-        let mut command = fixture.command();
-        command
-            .args(["install", "mcp-claude-code"])
-            .arg(&served)
-            .args(extra);
-        command
-    };
-    let ran = typing(install(&["--run"]), None);
-    assert!(ran.status.success(), "{ran:?}");
-    let said = stderr(&ran);
-    assert!(
-        said.contains(&format!(
-            "filepnt: install will set Claude Code's `filepnt` server (`claude mcp add`) to serve {}",
-            served.display()
-        )),
-        "{said}"
-    );
-    let result: Value = serde_json::from_slice(&ran.stdout).unwrap();
-    assert_eq!(result["status"], "added", "{result}");
-    let recorded = fs::read_to_string(&record).unwrap();
-    let words: Vec<&str> = recorded.split_whitespace().collect();
-    assert_eq!(
-        words[..6],
-        ["mcp", "add", "filepnt", "--", "filepnt", "mcp"],
-        "{recorded}"
-    );
-    assert_eq!(words.len(), 7, "no powers granted: {recorded}");
-
-    // With a power, the statement comes before the typed confirmation, and a
-    // wrong name changes nothing: claude is not run, no allowance is written.
-    fs::remove_file(&record).unwrap();
-    let config = config_text(&fixture);
-    let wrong = typing(install(&["--run", "--allow-content"]), Some("nope"));
-    assert!(!wrong.status.success(), "{wrong:?}");
-    let said = stderr(&wrong);
-    let statement = said.find("install will set").unwrap();
-    let allowance = said.find("and allow content for that folder").unwrap();
-    let prompt = said.find("Type served to confirm").unwrap();
-    assert!(statement < allowance && allowance < prompt, "{said}");
-    assert!(!record.exists(), "claude ran before the confirmation");
-    assert_eq!(config_text(&fixture), config);
-
-    let right = typing(install(&["--run", "--allow-content"]), Some("served"));
-    assert!(right.status.success(), "{right:?}");
-    let recorded = fs::read_to_string(&record).unwrap();
-    assert!(
-        recorded.trim_end().ends_with("--allow-content"),
-        "{recorded}"
-    );
-    assert!(config_text(&fixture).contains(&folder_key(&served)));
-}
+// What `install --run` does and asks is proved in tests/one_install.rs
+// (MCP-005): it performs the printed line and nothing else.
 
 #[test]
 fn install_run_finds_the_host_only_in_absolute_path_folders() {

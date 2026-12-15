@@ -417,7 +417,10 @@ enum Command {
         #[command(subcommand)]
         action: JobAction,
     },
-    /// Print the setup that registers filepnt's MCP server with a client; with --run, perform it.
+    /// Register filepnt's MCP server with a client, once per machine: prints the line, or runs it with --run.
+    #[command(
+        after_help = "Without --run it prints the `claude mcp add` line, then the allowance line you run at a\nterminal for each folder when --allow-content, --allow-vision or --allow-env-names is given,\nand changes nothing. With --run it performs that line and nothing else: it sets no\nallowance and asks for nothing.\n\nExamples:\n  filepnt install mcp-claude-code --run   # once per machine\n  filepnt install mcp-claude-code --allow-content --run"
+    )]
     Install {
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(INSTALL_TARGETS))]
         client: String,
@@ -425,12 +428,13 @@ enum Command {
         target: Target,
         #[command(flatten)]
         powers: Powers,
-        /// Perform the registration instead of printing it: set the folder's allowance
-        /// (typed confirmation), then add the server to the client's configuration.
+        /// Perform the printed registration, and nothing else.
         #[arg(long)]
         run: bool,
-        /// Where the registration goes: `user` (the default without a folder) serves the
-        /// indexed folder each session is in; `project` pins the server to one folder.
+        /// With --run, replace a different filepnt registration at that scope.
+        #[arg(long, requires = "run")]
+        replace: bool,
+        /// `user` (default): every session, on the indexed folder it is in. `project`: this folder's form, pinned to it.
         #[arg(long, value_parser = ["user", "project"])]
         scope: Option<String>,
     },
@@ -939,105 +943,6 @@ fn opencode_global() -> Result<PathBuf> {
     Ok(config.join("opencode").join("opencode.json"))
 }
 
-fn install_snippet(
-    client: &str,
-    root: Option<&Path>,
-    powers: Powers,
-    project: bool,
-) -> Result<serde_json::Value> {
-    let mut command = vec!["filepnt".to_owned(), "mcp".to_owned()];
-    let root = match root {
-        Some(root) => {
-            let root = root.canonicalize().context("resolve the folder to serve")?;
-            let root = root
-                .to_str()
-                .context("the folder path must be UTF-8")?
-                .to_owned();
-            command.push(root.clone());
-            Some(root)
-        }
-        None => None,
-    };
-    command.extend(powers.flags().into_iter().map(str::to_owned));
-    // Only the powers that need the person's allowance; the rest are on by
-    // default (A20).
-    let granted: Vec<String> = powers
-        .granted()
-        .into_iter()
-        .map(|power| format!("--allow-{power}"))
-        .collect();
-    let powers_list = powers.granted().join(",");
-    let allowance = (!granted.is_empty()).then(|| match &root {
-        Some(root) => format!(
-            "filepnt config set {} --allow {powers_list}",
-            config::folder_key(Path::new(root))
-        ),
-        // Registering once grants nothing anywhere: each folder is allowed
-        // by the person on its own (A19).
-        None => {
-            format!("filepnt config set FOLDER --allow {powers_list}, for each folder you allow")
-        }
-    });
-    let note = if granted.is_empty() {
-        "organizing, pruning, scheduling and model runs (which may cost money) are on; file content is not: add --allow-content to `filepnt install` to grant it, or --deny-* to turn a power off".to_owned()
-    } else if root.is_none() {
-        format!(
-            "grants at most {} in each folder, and only what you allow for that folder",
-            granted.join(", ")
-        )
-    } else {
-        format!(
-            "grants {}; drop a flag to withhold that power",
-            granted.join(", ")
-        )
-    };
-    Ok(match client {
-        "mcp-claude-code" => {
-            let mut args: Vec<String> = vec!["claude".into(), "mcp".into(), "add".into()];
-            match (&root, project) {
-                (None, _) => args.extend(["--scope".into(), "user".into()]),
-                (Some(_), true) => args.extend(["--scope".into(), "project".into()]),
-                (Some(_), false) => {}
-            }
-            args.extend(["filepnt".into(), "--".into()]);
-            args.extend(command);
-            let how = if root.is_some() {
-                "run this to let Claude Code use filepnt on this folder"
-            } else {
-                "run this once to let Claude Code use filepnt in every session, on the indexed folder it is in"
-            };
-            serde_json::json!({
-                "how": how,
-                "command": args,
-                "powers": note,
-                "allowance": allowance,
-            })
-        }
-        "mcp-opencode" => {
-            let how = if root.is_some() {
-                "merge into opencode.json".to_owned()
-            } else {
-                format!(
-                    "merge once into {}, for every project",
-                    opencode_global()?.display()
-                )
-            };
-            serde_json::json!({
-                "how": how,
-                "config": {"mcp": {"filepnt": {"type": "local", "command": command, "enabled": true}}},
-                "powers": note,
-                "allowance": allowance,
-            })
-        }
-        other => bail!(
-            "install targets: {} (not `{other}`)",
-            INSTALL_TARGETS.join(", ")
-        ),
-    })
-}
-
-/// Perform what `install` prints (convention 4, `--run`): say what will
-/// change, set the allowance (typed confirmation), then register the server.
 /// The first file named `name` in a PATH folder given as an absolute path
 /// on this machine. On Windows `name.exe` and then `name.cmd`, the form npm
 /// installs, in that fixed order whatever PATHEXT says (IFACE-033).
@@ -1080,112 +985,326 @@ fn is_program(path: &Path) -> bool {
     path.is_file()
 }
 
-fn install_run(
+/// A command line as a person would type it: words with spaces or quotes
+/// are quoted.
+fn shell_line(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| {
+            if word.is_empty() || word.contains([' ', '"', '\'', '\t']) {
+                format!("\"{}\"", word.replace('"', "\\\""))
+            } else {
+                word.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The JSON file at `path`, or None when there is none or it is not JSON:
+/// filepnt only reads it, to see what is registered.
+fn read_registered(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Claude Code's own per-user file, where it keeps user-scope servers and
+/// each folder's local ones.
+fn claude_json() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return Some(dir.join(".claude.json"));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    names
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .find(|home| home.is_absolute())
+        .map(|home| home.join(".claude.json"))
+}
+
+/// A folder as Claude Code keys it: forward slashes, and on Windows any case.
+fn claude_key(folder: &Path) -> String {
+    let key = folder.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+/// The launch line of a registered entry, `command args...`.
+fn entry_line(entry: &serde_json::Value) -> Option<Vec<String>> {
+    let mut words = vec![entry["command"].as_str()?.to_owned()];
+    for arg in entry["args"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        words.push(arg.as_str()?.to_owned());
+    }
+    Some(words)
+}
+
+/// `filepnt install CLIENT` (convention A21): without `run`, the line that
+/// registers the server and the allowance line, changing nothing; with
+/// `run`, that registration and nothing else. Returns the result and the
+/// lines a person reads.
+fn install(
     client: &str,
-    root: Option<&Path>,
+    pinned: Option<&Path>,
     powers: Powers,
-    snippet: serde_json::Value,
-) -> Result<serde_json::Value> {
-    let granted: Vec<String> = powers.granted().into_iter().map(str::to_owned).collect();
-    let opencode = match root {
-        Some(_) => std::env::current_dir()
-            .context("find the current folder")?
-            .join("opencode.json"),
-        None => opencode_global()?,
-    };
-    let target = match client {
-        "mcp-opencode" => format!("the `filepnt` server in {}", opencode.display()),
-        _ if root.is_none() => {
-            "Claude Code's `filepnt` server for you (`claude mcp add --scope user`)".to_owned()
+    scope: &str,
+    run: bool,
+    replace: bool,
+) -> Result<(serde_json::Value, Vec<String>)> {
+    let mut launch = vec!["filepnt".to_owned(), "mcp".to_owned()];
+    let pinned = match pinned {
+        Some(folder) => {
+            let folder = folder
+                .canonicalize()
+                .context("resolve the folder to serve")?;
+            let text = folder
+                .to_str()
+                .context("the folder path must be UTF-8")?
+                .to_owned();
+            // A canonical Windows path carries a prefix no client needs.
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+            launch.push(text);
+            Some(folder)
         }
-        _ => "Claude Code's `filepnt` server (`claude mcp add`)".to_owned(),
+        None => None,
     };
-    match root {
-        Some(root) => eprintln!(
-            "filepnt: install will set {target} to serve {}",
-            root.display()
-        ),
-        None => eprintln!(
-            "filepnt: install will set {target} to serve the indexed folder each session is in; it allows nothing anywhere"
-        ),
-    }
-    if root.is_some() && !granted.is_empty() {
-        eprintln!(
-            "filepnt: and allow {} for that folder in your per-user configuration",
-            granted.join(", ")
-        );
-    }
-    let allowance = match root {
-        Some(root) if !granted.is_empty() => config::set_folder(root, Some(&granted), None, None)?,
-        _ => serde_json::Value::Null,
+    launch.extend(powers.flags().into_iter().map(str::to_owned));
+    // Content stays two steps (A20): the launch flag here, and the
+    // person's own line at a terminal for each folder, never run by install.
+    let granted = powers.granted();
+    let allowance = (!granted.is_empty()).then(|| {
+        let folder = match &pinned {
+            Some(folder) => config::folder_key(folder),
+            None => "FOLDER".to_owned(),
+        };
+        format!("filepnt config set {folder} --allow {}", granted.join(","))
+    });
+    let powers_note = if granted.is_empty() {
+        "organizing, pruning, scheduling and model runs (which may cost money) are on; file content is not: add --allow-content to grant it, or --deny-* to turn a power off".to_owned()
+    } else {
+        format!(
+            "offers {} at most; each folder needs your allowance line",
+            granted
+                .iter()
+                .map(|power| format!("--allow-{power}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     };
+    let here = std::env::current_dir().context("find the current folder")?;
     match client {
         "mcp-opencode" => {
-            let mut document: serde_json::Value = match fs::read_to_string(&opencode) {
+            let file = match scope {
+                "project" => here.join("opencode.json"),
+                _ => opencode_global()?,
+            };
+            let entry = serde_json::json!({"type": "local", "command": launch, "enabled": true});
+            let snippet = serde_json::json!({"mcp": {"filepnt": entry}});
+            let line = format!("add to {}: {snippet}", file.display());
+            let mut lines = vec![line.clone()];
+            lines.extend(allowance.clone());
+            if !run {
+                let result = serde_json::json!({
+                    "config": snippet, "file": file, "scope": scope, "line": line,
+                    "allowance": allowance, "powers": powers_note,
+                });
+                return Ok((result, lines));
+            }
+            let mut document: serde_json::Value = match fs::read_to_string(&file) {
                 Ok(text) => serde_json::from_str(&text).with_context(|| {
                     format!(
-                        "{} is not plain JSON; merge the printed setup by hand",
-                        opencode.display()
+                        "{} is not plain JSON; merge this by hand: {snippet}",
+                        file.display()
                     )
                 })?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     serde_json::json!({"$schema": "https://opencode.ai/config.json"})
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| format!("read {}", opencode.display()));
+                    return Err(error).with_context(|| format!("read {}", file.display()));
                 }
             };
-            let entry = snippet["config"]["mcp"]["filepnt"].clone();
-            let object = document
-                .as_object_mut()
-                .with_context(|| format!("{} is not a JSON object", opencode.display()))?;
-            let servers = object
-                .entry("mcp")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-                .with_context(|| format!("`mcp` in {} is not an object", opencode.display()))?;
-            let replaced = servers.insert("filepnt".to_owned(), entry).is_some();
-            let text = serde_json::to_string_pretty(&document)? + "\n";
-            if let Some(parent) = opencode.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
+            let existing = document["mcp"]["filepnt"].clone();
+            let status = if existing.is_null() {
+                "added"
+            } else if existing["command"] == entry["command"] {
+                "unchanged"
+            } else if replace {
+                "replaced"
+            } else {
+                bail!(
+                    "a different filepnt server is registered in {}: {}; this would register {}; run again with --replace to replace it",
+                    file.display(),
+                    existing["command"],
+                    entry["command"]
+                )
+            };
+            if status != "unchanged" {
+                let object = document
+                    .as_object_mut()
+                    .with_context(|| format!("{} is not a JSON object", file.display()))?;
+                let servers = object
+                    .entry("mcp")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .with_context(|| format!("`mcp` in {} is not an object", file.display()))?;
+                servers.insert("filepnt".to_owned(), entry);
+                let text = serde_json::to_string_pretty(&document)? + "\n";
+                if let Some(parent) = file.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
+                let temporary = file.with_extension("json.filepnt-tmp");
+                fs::write(&temporary, text)
+                    .with_context(|| format!("write {}", temporary.display()))?;
+                fs::rename(&temporary, &file)
+                    .with_context(|| format!("replace {}", file.display()))?;
             }
-            let temporary = opencode.with_extension("json.filepnt-tmp");
-            fs::write(&temporary, text)
-                .with_context(|| format!("write {}", temporary.display()))?;
-            fs::rename(&temporary, &opencode)
-                .with_context(|| format!("replace {}", opencode.display()))?;
-            Ok(serde_json::json!({
-                "status": if replaced { "replaced" } else { "added" },
-                "file": opencode,
-                "allowance": allowance,
-            }))
+            let sentence = match status {
+                "unchanged" => format!(
+                    "filepnt is already registered for OpenCode at {scope} scope in {}, as asked; nothing changed",
+                    file.display()
+                ),
+                "replaced" => format!(
+                    "replaced filepnt for OpenCode at {scope} scope in {}",
+                    file.display()
+                ),
+                _ => format!(
+                    "registered filepnt for OpenCode at {scope} scope in {}",
+                    file.display()
+                ),
+            };
+            let mut lines = vec![sentence];
+            lines.extend(allowance.clone());
+            Ok((
+                serde_json::json!({"status": status, "client": "opencode", "scope": scope,
+                    "file": file, "allowance": allowance}),
+                lines,
+            ))
         }
         _ => {
-            let command: Vec<String> = serde_json::from_value(snippet["command"].clone())?;
-            // The host is looked up only in PATH folders given as absolute
-            // paths: never the current folder, filepnt's own folder or a
-            // relative entry, where a planted `claude` could wait.
-            let status = match host_on_path(&command[0]) {
-                Some(program) => std::process::Command::new(program)
-                    .args(&command[1..])
-                    .stdout(std::process::Stdio::null())
-                    .status(),
-                None => Err(std::io::ErrorKind::NotFound.into()),
+            let mut command: Vec<String> =
+                ["claude", "mcp", "add", "--scope", scope, "filepnt", "--"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            command.extend(launch.iter().cloned());
+            let line = shell_line(&command);
+            let mut lines = vec![line.clone()];
+            lines.extend(allowance.clone());
+            // What is registered already: the person's user-scope entry and
+            // this folder's local one in Claude Code's file, and this
+            // folder's shared .mcp.json. filepnt only reads them.
+            let claude_file = claude_json();
+            let claude = claude_file.as_deref().and_then(read_registered);
+            let user = claude
+                .as_ref()
+                .map(|claude| claude["mcpServers"]["filepnt"].clone())
+                .filter(|entry| !entry.is_null());
+            let local = claude.as_ref().and_then(|claude| {
+                let key = claude_key(&here);
+                claude["projects"].as_object().and_then(|projects| {
+                    projects
+                        .iter()
+                        .find(|(folder, _)| claude_key(Path::new(folder.as_str())) == key)
+                        .map(|(_, project)| project["mcpServers"]["filepnt"].clone())
+                        .filter(|entry| !entry.is_null())
+                })
+            });
+            let mcp_json = here.join(".mcp.json");
+            let shared = read_registered(&mcp_json)
+                .map(|document| document["mcpServers"]["filepnt"].clone())
+                .filter(|entry| !entry.is_null());
+            if scope == "user" {
+                if shared.is_some() {
+                    eprintln!(
+                        "filepnt: a filepnt server in {} takes precedence over the user-scope one in this folder; it is left alone",
+                        mcp_json.display()
+                    );
+                } else if local.is_some() {
+                    eprintln!(
+                        "filepnt: this folder's own filepnt server in {} takes precedence over the user-scope one here; it is left alone",
+                        claude_file
+                            .as_deref()
+                            .map(|file| file.display().to_string())
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            if !run {
+                let result = serde_json::json!({
+                    "command": command, "line": line, "scope": scope,
+                    "allowance": allowance, "powers": powers_note,
+                });
+                return Ok((result, lines));
+            }
+            let existing = match scope {
+                "project" => shared,
+                _ => user,
             };
-            let status = status.map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        anyhow::anyhow!(
-                            "`claude` was not found on PATH; run the command `filepnt install mcp-claude-code` prints yourself"
-                        )
-                    } else {
-                        anyhow::Error::new(error).context("run claude mcp add")
-                    }
+            let status = match existing.as_ref().and_then(entry_line) {
+                None if existing.is_some() && !replace => bail!(
+                    "a filepnt server Claude Code cannot be read for is registered at {scope} scope; run again with --replace to replace it with `{}`",
+                    shell_line(&launch)
+                ),
+                None if existing.is_none() => "added",
+                Some(words) if words == launch => "unchanged",
+                Some(words) if !replace => bail!(
+                    "a different filepnt server is registered for Claude Code at {scope} scope: `{}`; this would register `{}`; run again with --replace to replace it",
+                    shell_line(&words),
+                    shell_line(&launch)
+                ),
+                _ => "replaced",
+            };
+            if status != "unchanged" {
+                // The host is looked up only in PATH folders given as
+                // absolute paths: never the current folder, filepnt's own
+                // folder or a relative entry, where a planted `claude` could
+                // wait.
+                let program = host_on_path("claude").with_context(|| {
+                    format!("`claude` was not found on PATH; run this line yourself: {line}")
                 })?;
-            ensure!(status.success(), "`claude mcp add` failed ({status})");
-            Ok(
-                serde_json::json!({"status": "added", "client": "claude-code", "allowance": allowance}),
-            )
+                let claude = |args: &[String]| -> Result<()> {
+                    let status = std::process::Command::new(&program)
+                        .args(args)
+                        .stdout(std::process::Stdio::null())
+                        .status()
+                        .with_context(|| format!("run {}", shell_line(args)))?;
+                    ensure!(
+                        status.success(),
+                        "`claude {}` failed ({status})",
+                        shell_line(args)
+                    );
+                    Ok(())
+                };
+                if status == "replaced" {
+                    claude(&["mcp", "remove", "filepnt", "--scope", scope].map(str::to_owned))?;
+                }
+                claude(&command[1..])?;
+            }
+            let sentence = match status {
+                "unchanged" => format!(
+                    "filepnt is already registered for Claude Code at {scope} scope, as asked; nothing changed"
+                ),
+                "replaced" => {
+                    format!("replaced filepnt for Claude Code at {scope} scope: {line}")
+                }
+                _ => format!("registered filepnt for Claude Code at {scope} scope: {line}"),
+            };
+            let mut lines = vec![sentence];
+            lines.extend(allowance.clone());
+            Ok((
+                serde_json::json!({"status": status, "client": "claude-code", "scope": scope,
+                    "line": line, "allowance": allowance}),
+                lines,
+            ))
         }
     }
 }
@@ -1386,6 +1505,34 @@ fn run() -> Result<()> {
     }
     let message = args.message;
     let command = args.command;
+    // One install command, the same in every datapnt tool (A21).
+    if let Command::Install {
+        client,
+        target,
+        powers,
+        run,
+        replace,
+        scope,
+    } = &command
+    {
+        let scope = scope.as_deref().unwrap_or("user");
+        let named = target.directory.clone().or(args.root.clone());
+        let pinned = match (scope, named) {
+            ("project", None) => {
+                Some(std::env::current_dir().context("find the current folder to pin")?)
+            }
+            (_, named) => named,
+        };
+        let (result, lines) = install(client, pinned.as_deref(), *powers, scope, *run, *replace)?;
+        if output.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
     let registry_result = match &command {
         Command::Models => Some(models::list()?),
         Command::Tools => {
@@ -1406,34 +1553,6 @@ fn run() -> Result<()> {
                 .or(args.root.clone())
                 .context("name the folder to mark private")?,
         )?),
-        Command::Install {
-            client,
-            target,
-            powers,
-            run,
-            scope,
-        } => {
-            // Without a folder the server is registered once for the person
-            // and serves the indexed folder each session is in (A19); a
-            // folder, or `--scope project`, pins it to one folder.
-            let named = target.directory.clone().or(args.root.clone());
-            let pinned = match (scope.as_deref(), named) {
-                (Some("user"), Some(_)) => bail!(
-                    "--scope user serves the folder each session is in; leave the folder out, or use --scope project to pin it"
-                ),
-                (Some("project"), None) => {
-                    Some(std::env::current_dir().context("find the current folder to pin")?)
-                }
-                (_, named) => named,
-            };
-            let project = scope.as_deref() == Some("project");
-            let snippet = install_snippet(client, pinned.as_deref(), *powers, project)?;
-            Some(if *run {
-                install_run(client, pinned.as_deref(), *powers, snippet)?
-            } else {
-                snippet
-            })
-        }
         Command::Config {
             action: ConfigAction::Check { name },
             ..

@@ -1888,8 +1888,11 @@ fn commands_come_first_and_the_folder_follows() {
         .output()
         .unwrap();
     let claude: Value = serde_json::from_slice(&claude.stdout).unwrap();
-    assert_eq!(claude["command"][5], "filepnt");
-    assert_eq!(claude["command"][6], "mcp");
+    // One form for every tool, user scope by default (MCP-005).
+    assert_eq!(claude["command"][3], "--scope");
+    assert_eq!(claude["command"][4], "user");
+    assert_eq!(claude["command"][7], "filepnt");
+    assert_eq!(claude["command"][8], "mcp");
     // File content is the one power it says is not on (MCP-004).
     assert!(
         claude["powers"]
@@ -2809,7 +2812,7 @@ fn install_run_registers_the_server_it_prints() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     fs::create_dir(&project).unwrap();
-    // A folder with no allowance yet, so a power must be confirmed.
+    // A folder with no allowance: install never sets one (MCP-005).
     let served = fixture.0.join("served");
     fs::create_dir(&served).unwrap();
     let opencode = project.join("opencode.json");
@@ -2822,7 +2825,7 @@ fn install_run_registers_the_server_it_prints() {
         fixture
             .command()
             .current_dir(&project)
-            .args(["install", "mcp-opencode"])
+            .args(["install", "mcp-opencode", "--scope", "project"])
             .arg(&served)
             .args(extra)
             .output()
@@ -2834,17 +2837,10 @@ fn install_run_registers_the_server_it_prints() {
     let before = fs::read_to_string(&opencode).unwrap();
     assert!(!before.contains("filepnt"), "{before}");
 
-    // A power's allowance needs the typed name; without a terminal nothing is written.
-    let refused = install(&["--allow-content", "--run"]);
-    assert!(!refused.status.success(), "{refused:?}");
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("install will set"),
-        "{refused:?}"
-    );
-    assert_eq!(fs::read_to_string(&opencode).unwrap(), before);
-
-    // With no powers it merges the printed server, keeping everything else.
-    let ran = install(&["--run"]);
+    // With --run it merges the printed server, keeping everything else,
+    // and writes no allowance even when content is asked for.
+    let config = fs::read_to_string(fixture.config_dir().join("config.ini")).unwrap();
+    let ran = install(&["--allow-content", "--run"]);
     assert!(ran.status.success(), "{ran:?}");
     let result: Value = serde_json::from_slice(&ran.stdout).unwrap();
     assert_eq!(result["status"], "added");
@@ -2852,14 +2848,19 @@ fn install_run_registers_the_server_it_prints() {
     assert_eq!(merged["model"], "keep-me");
     assert_eq!(merged["mcp"]["other"]["command"][0], "x");
     assert_eq!(merged["mcp"]["filepnt"]["command"][1], "mcp");
-    let again: Value = serde_json::from_slice(&install(&["--run"]).stdout).unwrap();
-    assert_eq!(again["status"], "replaced");
+    assert_eq!(
+        fs::read_to_string(fixture.config_dir().join("config.ini")).unwrap(),
+        config
+    );
+    let again: Value =
+        serde_json::from_slice(&install(&["--allow-content", "--run"]).stdout).unwrap();
+    assert_eq!(again["status"], "unchanged");
 
     // A file with comments is left for the person to merge.
     fs::write(&opencode, "// comment\n{}").unwrap();
     let jsonc = install(&["--run"]);
     assert!(!jsonc.status.success());
-    assert!(String::from_utf8_lossy(&jsonc.stderr).contains("merge the printed setup by hand"));
+    assert!(String::from_utf8_lossy(&jsonc.stderr).contains("merge this by hand"));
     assert_eq!(fs::read_to_string(&opencode).unwrap(), "// comment\n{}");
 }
 
