@@ -61,6 +61,12 @@ filepnt tag standardize ./sample --model local
 
 Keys are read from the environment or a dotenv file, never stored. A folder marked with `filepnt folder private` is read only by a profile you mark private, and keeps its annotations inside. See [Model profiles](docs/model-profiles.md) and [Private folders](docs/private-folders.md).
 
+## Supervise model work
+
+In the terminal viewer press uppercase P to pause MCP tasks that use registered models across all folders in the same Filepnt data profile. The pause survives closing the viewer. Requests already dispatched can finish and incur charges. Annotation batches stop before another eligible file and report an interrupted result. Tag standardization checks between batches. Press uppercase U to allow new requests, then review progress and retry unfinished work. Old runs stay interrupted even after a quick resume.
+
+This control leaves local CLI work, caller-provided model tasks, scans and file moves alone. It does not change the agent's grants. A caller with unrestricted shell access can bypass MCP controls.
+
 ## For agents
 
 ```sh

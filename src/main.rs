@@ -19,6 +19,7 @@ mod organize;
 mod paging;
 mod policy;
 mod standardize;
+mod supervision;
 mod tasks;
 mod text;
 mod tui;

@@ -378,6 +378,10 @@ const HELP: &[(&str, &str)] = &[
         "Tab Shift-Tab",
         "focus the list or the detail pane; j k then scroll it",
     ),
+    (
+        "P / U",
+        "pause / resume MCP model tasks across this profile",
+    ),
     ("Ctrl-l", "redraw and re-read the inventory"),
     ("?", "this help; any key closes it"),
     ("q Ctrl-c", "quit"),
@@ -558,6 +562,9 @@ pub fn run(inventory: &Inventory) -> Result<()> {
     let mut app = App::new(inventory.root().display().to_string(), problem);
     app.read(inventory)?;
     let mut version = inventory.data_version()?;
+    if crate::supervision::paused()? {
+        app.note = Some("MCP model work paused across this profile · U resumes new runs".into());
+    }
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
         let mut redraw = true;
@@ -593,6 +600,13 @@ pub fn run(inventory: &Inventory) -> Result<()> {
                     _ => {}
                 },
                 Mode::Normal => {
+                    if matches!(key.code, KeyCode::Char('P' | 'U'))
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                    {
+                        app.note =
+                            Some(crate::supervision::control(key.code == KeyCode::Char('P')));
+                        continue;
+                    }
                     if let Some(action) = app.keys.press(key) {
                         if action == Action::Refresh {
                             terminal.clear()?;

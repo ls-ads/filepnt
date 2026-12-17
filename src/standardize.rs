@@ -270,6 +270,7 @@ fn record(
 
 /// Map pending tags in batches with a model until none remain.
 fn map_all(
+    permit: &crate::supervision::Permit,
     client: &ModelClient,
     target: &Connection,
     tags: &BTreeSet<String>,
@@ -280,6 +281,7 @@ fn map_all(
     let (instruction, _) = prompt();
     let mut mapped = 0;
     loop {
+        permit.check()?;
         if budget_tokens.is_some_and(|budget| client.tokens_used() >= budget) {
             return Ok(mapped);
         }
@@ -307,6 +309,7 @@ pub(crate) fn run(
     budget_tokens: Option<u64>,
     actor: &str,
 ) -> Result<Value> {
+    let permit = crate::supervision::Permit::start(actor, model)?;
     crate::tasks::check_budget(budget_tokens)?;
     let person = annotations::is_person(actor);
     let snapshot = Snapshot::read(inventory, !person)?;
@@ -336,6 +339,7 @@ pub(crate) fn run(
     let private_model = models::select(model, true).is_ok();
     let client = ModelClient::connect(&profile)?;
     let public = map_all(
+        &permit,
         &client,
         &inventory.db,
         &snapshot.public,
@@ -349,6 +353,7 @@ pub(crate) fn run(
             let shared = Store::Main(&inventory.db).vocabulary()?;
             for (root, tags) in &snapshot.private {
                 map_all(
+                    &permit,
                     &client,
                     &annotations::private_store(root)?,
                     tags,

@@ -158,6 +158,15 @@ fn spending_is_on_with_a_confirmation_and_the_persons_budget_as_its_ceiling() {
     let annotate = |flags: &[&str], arguments: Value| {
         fixture.unpinned(&root(&fixture), flags, &[("annotate_files", arguments)])[0].clone()
     };
+    let controls = fixture.config_dir().join("mcp-model-controls");
+    fs::write(&controls, b"P").unwrap();
+    let paused = annotate(
+        &[],
+        json!({"model":"fake","tasks":"summarize","confirm":true}),
+    );
+    assert!(is_error(&paused), "{paused}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fs::write(controls, b"PU").unwrap();
     // Each spend says so: without confirm nothing is sent.
     let unconfirmed = annotate(&[], json!({"model":"fake","tasks":"summarize"}));
     assert!(is_error(&unconfirmed), "{unconfirmed}");

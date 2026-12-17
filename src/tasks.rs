@@ -428,6 +428,7 @@ pub(crate) fn run(
     options: Options,
     actor: &str,
 ) -> Result<Value> {
+    let permit = crate::supervision::Permit::start(actor, &options.model)?;
     refresh(inventory, &options, actor)?;
     let file = target.resolve(inventory)?;
     let (path, _) = inventory.indexed_path(file)?;
@@ -439,6 +440,7 @@ pub(crate) fn run(
         // Report why this model may not read the file.
         models::select(&options.model, true)?;
     }
+    permit.check()?;
     let mut runner = Runner::new(&options.model)?;
     process(inventory, file, &tasks, &mut runner, actor, &mut 0)
 }
@@ -729,6 +731,7 @@ fn run_within(
     actor: &str,
     confirmed: Option<&std::collections::HashSet<(i64, String)>>,
 ) -> Result<Value> {
+    let permit = crate::supervision::Permit::start(actor, &batch.options.model)?;
     crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
     check_budget(batch.budget_tokens)?;
     refresh(inventory, &batch.options, actor)?;
@@ -741,6 +744,7 @@ fn run_within(
     let mut next_after = None;
     let mut budget_reached = false;
     let mut charged = 0;
+    let mut interrupted = false;
     for (file, path, metadata) in candidates(inventory, batch.after)? {
         if results.len() as u32 == batch.limit {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
@@ -778,6 +782,11 @@ fn run_within(
             kept += 1;
             continue;
         }
+        if permit.stopped() {
+            interrupted = true;
+            next_after = results.last().and_then(|result| result["file_id"].as_i64());
+            break;
+        }
         let result = process(
             inventory,
             file,
@@ -797,6 +806,9 @@ fn run_within(
         results.push(result);
     }
     let mut output = json!({"processed":results.len(),"skipped":skipped,"next_after":next_after});
+    if interrupted {
+        output["interrupted"] = json!(true);
+    }
     if confirmed.is_some() {
         output["kept_unconfirmed"] = json!(kept);
     }
