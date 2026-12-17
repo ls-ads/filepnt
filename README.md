@@ -4,7 +4,7 @@ A file adapter for people and MCP agents. Search folders, track changes and plan
 
 **Built for humans and agents.** Watch the file ledger update as an agent works. Mark private folders off limits and review planned moves. The goal is any agent working with any file type.
 
-**Open by default.** Datapnt lets agents act while you monitor the work. Restrict permissions, private content and spending as needed. Paid operations can be enabled by default on tools that support them. Check permissions and set a budget before starting. Content protections and required confirmations still apply.
+**Open by default.** Agents can run registered models with confirmation. Use `--deny-spend` to refuse those calls. In the terminal viewer, press **P** to pause new MCP model requests across this data profile and **U** to permit new runs. In-flight calls can finish. Set an optional daily token budget across profiles to limit new requests.
 
 **One Rust stack.** We aim to reach every operating system and architecture, including the web through WebAssembly. See the [release assets](https://github.com/ls-ads/filepnt/releases) for current builds.
 
@@ -67,6 +67,14 @@ In the terminal viewer press uppercase P to pause MCP tasks that use registered 
 
 This control leaves local CLI work, caller-provided model tasks, scans and file moves alone. It does not change the agent's grants. A caller with unrestricted shell access can bypass MCP controls.
 
+## Daily MCP token budget
+
+Create `daily-budget.json` containing `{"tokens":50000}` in the operating system’s Filepnt configuration folder. Use `~/.config/filepnt` on Linux, `~/Library/Application Support/filepnt` on macOS or the `filepnt` folder in Windows Roaming AppData. Set the value to zero to block model completions. Remove the file to disable the daily check. Changing `FILEPNT_HOME` leaves this setting and the shared counter in place.
+
+Registered MCP annotations and tag standardization share the allowance across processes and folders for one OS user on this machine. Before a request, Filepnt reserves one token per serialized request byte plus the requested output limit. If the reservation cannot fit, the model receives no completion request. A positive `usage.total_tokens` replaces the reservation. Uncertain calls, including missing usage or interrupted requests, keep the reservation. The ledger in the OS data folder (`daily-usage.sqlite3`) stores only UTC dates and totals. A new UTC day starts a fresh allowance.
+
+This guards admission. Provider tokenization, hidden tokens and prices vary, and a dispatched call can exceed the estimate. Use a provider limit to control actual charges. CLI runs and work performed by the calling agent are outside this allowance. Folder `--budget-tokens` remains a separate per-run threshold checked between requests.
+
 ## For agents
 
 ```sh
@@ -74,7 +82,7 @@ filepnt install mcp-claude-code   # once per machine
 filepnt install mcp-claude-code --allow-content   # with file content
 ```
 
-It runs `claude mcp add --scope user` and nothing else; `--print` shows the line and changes nothing. Each session works on the indexed folder it was started in; `install mcp-opencode` does the same for OpenCode. From the start an agent can organize files, prune the ledger, schedule scans, write its own annotations and run your registered models. A model run may cost money, so each takes `confirm: true`; `filepnt config set ./sample --budget-tokens 50000` caps a folder, and with no budget there is no ceiling. `--deny-spend`, `--deny-apply`, `--deny-prune` or `--deny-schedule` at launch, or `config set ./sample --deny spend`, turns a power off.
+It runs `claude mcp add --scope user` and nothing else; `--print` shows the line and changes nothing. Each session works on the indexed folder it was started in; `install mcp-opencode` does the same for OpenCode. From the start an agent can organize files, prune the ledger, schedule scans, write its own annotations and run your registered models. A model run may cost money, so each takes `confirm: true`; `filepnt config set ./sample --budget-tokens 50000` sets a per-run threshold for that folder. `--deny-spend`, `--deny-apply`, `--deny-prune` or `--deny-schedule` at launch, or `config set ./sample --deny spend`, turns a power off.
 
 File text, summaries and tags need `--allow-content` at launch and, for each folder, `filepnt config set ./sample --allow content`, the line install prints. `--allow-vision` and `--allow-env-names` work the same way.
 
@@ -82,7 +90,7 @@ The command line and the MCP server offer the same operations: `filepnt tools` l
 
 ## Security and privacy
 
-filepnt keeps credential files out of extraction and refuses any extract that looks like it holds a secret. Private folders stay closed to every agent. An agent has every power but content from the start, including model runs, which take `confirm: true` and stop at a folder's budget; with no budget set there is no ceiling. It cannot overwrite a field you wrote by hand. The MCP server is the boundary: an agent with a shell running as you can read your files directly, whatever filepnt does. See [SECURITY.md](SECURITY.md).
+filepnt keeps credential files out of extraction and refuses any extract that looks like it holds a secret. Private folders stay closed to every agent. An agent has every power but content from the start, including model runs, which take `confirm: true` and check any configured token budgets. It cannot overwrite a field you wrote by hand. The MCP server is the boundary: an agent with a shell running as you can read your files directly, whatever filepnt does. See [SECURITY.md](SECURITY.md).
 
 ## Documentation
 

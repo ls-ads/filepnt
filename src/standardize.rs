@@ -337,7 +337,7 @@ pub(crate) fn run(
     }
     let profile = models::select(model, false)?;
     let private_model = models::select(model, true).is_ok();
-    let client = ModelClient::connect(&profile)?;
+    let client = ModelClient::connect(&profile)?.monitored(&permit);
     let public = map_all(
         &permit,
         &client,

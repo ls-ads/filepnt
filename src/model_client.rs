@@ -11,6 +11,7 @@ use crate::{models::Profile, policy};
 const MAX_REQUEST_BYTES: usize = 32_000;
 
 pub(crate) struct ModelClient {
+    permit: Option<crate::supervision::Permit>,
     endpoint: String,
     model_id: String,
     auth: Option<String>,
@@ -22,6 +23,11 @@ pub(crate) struct ModelClient {
 }
 
 impl ModelClient {
+    pub(crate) fn monitored(mut self, permit: &crate::supervision::Permit) -> Self {
+        self.permit = Some(permit.clone());
+        self
+    }
+
     /// The model to record: the one the endpoint reported answering, or
     /// the profile's model ID when it reported none (convention 13.7).
     pub(crate) fn model_id(&self) -> String {
@@ -63,8 +69,11 @@ impl ModelClient {
                 .map_or(0, str::len);
             ((sent + received) / 4) as u64
         };
-        self.used
-            .set(self.used.get() + reported.unwrap_or_else(estimated));
+        self.used.set(
+            self.used
+                .get()
+                .saturating_add(reported.unwrap_or_else(estimated)),
+        );
         let choice = &response["choices"][0];
         ensure!(
             choice["finish_reason"] != "length",
@@ -91,6 +100,7 @@ impl ModelClient {
             model_id: profile.model_id.clone(),
             auth,
             http,
+            permit: None,
             used: std::cell::Cell::new(0),
             reported: std::cell::RefCell::new(None),
         };
@@ -110,6 +120,9 @@ impl ModelClient {
     }
 
     fn complete(&self, request: &Value) -> Result<Value> {
+        let max_tokens = request["max_tokens"]
+            .as_u64()
+            .context("missing output limit")?;
         let body = serde_json::to_vec(request)?;
         ensure!(
             body.len() <= MAX_REQUEST_BYTES,
@@ -122,7 +135,11 @@ impl ModelClient {
         if let Some(auth) = &self.auth {
             request = request.header("Authorization", auth);
         }
-        receive(request.send(&body[..]))
+        let send = || receive(request.send(&body[..]));
+        match &self.permit {
+            Some(permit) => permit.dispatch(body.len(), max_tokens, send),
+            None => send(),
+        }
     }
 }
 

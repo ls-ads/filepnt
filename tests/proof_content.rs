@@ -927,6 +927,53 @@ fn private_pdfs_and_images_need_a_registered_converter_not_one_on_path() {
 // MODEL-001 --------------------------------------------------------------
 
 #[test]
+fn daily_budget_persists_between_mcp_processes_but_leaves_cli_available() {
+    let model = recording_model("127.0.0.1", "fake", None).unwrap();
+    let fixture = Fixture::new();
+    configure(
+        &fixture,
+        &model_section("fake", &model.endpoint, "fake", false),
+    );
+    fs::write(fixture.path("note.txt"), "a note for the model").unwrap();
+    fixture.run("index");
+    let file = id_of(&fixture, "note.txt");
+    let limit = fixture.0.join("os/config/filepnt/daily-budget.json");
+    fs::create_dir_all(limit.parent().unwrap()).unwrap();
+    fs::write(&limit, r#"{"tokens":50000}"#).unwrap();
+    let summarize = || {
+        fixture.mcp_response(
+            &["--allow-annotate", "--allow-content"],
+            "summarize_file",
+            json!({"file_id":file, "model":"fake"}),
+        )
+    };
+    let first = summarize();
+    assert_eq!(model.completions().len(), 1, "{first}");
+    let db =
+        rusqlite::Connection::open(fixture.0.join("os/data/filepnt/daily-usage.sqlite3")).unwrap();
+    let tokens: i64 = db
+        .query_row("SELECT tokens FROM daily", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tokens, 100);
+    fs::write(&limit, r#"{"tokens":100}"#).unwrap();
+    let blocked = summarize();
+    assert!(
+        blocked.to_string().contains("daily token budget"),
+        "{blocked}"
+    );
+    assert_eq!(model.completions().len(), 1);
+    fixture.run_args(&[
+        "file",
+        "annotate",
+        "--model",
+        "fake",
+        "--tasks",
+        "summarize",
+    ]);
+    assert_eq!(model.completions().len(), 2);
+}
+
+#[test]
 fn an_endpoint_receives_only_the_tasks_predefined_prompt() {
     let model = recording_model("127.0.0.1", "fake", None).unwrap();
     let fixture = Fixture::new();

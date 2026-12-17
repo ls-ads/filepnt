@@ -55,6 +55,9 @@ pub(crate) fn control(pause: bool) -> String {
     }
 }
 
+mod daily;
+
+#[derive(Clone)]
 pub(crate) struct Permit(Option<(PathBuf, u64)>);
 
 impl Permit {

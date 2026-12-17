@@ -299,7 +299,8 @@ enum Runner {
     Model {
         profile: Box<models::Profile>,
         private: bool,
-        client: Option<ModelClient>,
+        client: Option<Box<ModelClient>>,
+        permit: crate::supervision::Permit,
     },
 }
 
@@ -314,7 +315,7 @@ impl Runner {
         }
     }
 
-    fn new(model: &str) -> Result<Self> {
+    fn new(model: &str, permit: &crate::supervision::Permit) -> Result<Self> {
         if model == models::CALLER {
             return Ok(Self::Caller);
         }
@@ -325,6 +326,7 @@ impl Runner {
             profile: Box::new(profile),
             private,
             client: None,
+            permit: permit.clone(),
         })
     }
 }
@@ -371,7 +373,10 @@ fn process(
     let (prompt, schema) = tasks.contract();
     let context = json!({"excerpt":text,"partial":!excerpt["next_after"].is_null()});
     let Runner::Model {
-        profile, client, ..
+        profile,
+        client,
+        permit,
+        ..
     } = runner
     else {
         return Ok(
@@ -393,7 +398,7 @@ fn process(
         return Err(inventory.keep(Path::new(&path), actor, &held)?);
     }
     if client.is_none() {
-        *client = Some(ModelClient::connect(profile)?);
+        *client = Some(Box::new(ModelClient::connect(profile)?.monitored(permit)));
     }
     let client = client.as_ref().context("model client unavailable")?;
     let result = client.complete_json(&prompt, &context, tasks.max_tokens())?;
@@ -441,7 +446,7 @@ pub(crate) fn run(
         models::select(&options.model, true)?;
     }
     permit.check()?;
-    let mut runner = Runner::new(&options.model)?;
+    let mut runner = Runner::new(&options.model, &permit)?;
     process(inventory, file, &tasks, &mut runner, actor, &mut 0)
 }
 
@@ -735,7 +740,7 @@ fn run_within(
     crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
     check_budget(batch.budget_tokens)?;
     refresh(inventory, &batch.options, actor)?;
-    let mut runner = Runner::new(&batch.options.model)?;
+    let mut runner = Runner::new(&batch.options.model, &permit)?;
     let caller = matches!(runner, Runner::Caller);
     let mut privacy = annotations::Privacy::default();
     let mut results: Vec<Value> = Vec::new();
@@ -751,7 +756,7 @@ fn run_within(
             break;
         }
         if let Some(budget) = batch.budget_tokens
-            && runner.tokens_used() + charged >= budget
+            && runner.tokens_used().saturating_add(charged) >= budget
         {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
             budget_reached = true;
@@ -813,7 +818,7 @@ fn run_within(
         output["kept_unconfirmed"] = json!(kept);
     }
     if let Runner::Model { .. } = runner {
-        output["tokens_used"] = json!(runner.tokens_used() + charged);
+        output["tokens_used"] = json!(runner.tokens_used().saturating_add(charged));
         output["budget_reached"] = json!(budget_reached);
     }
     if let Runner::Caller = runner {
