@@ -1,10 +1,10 @@
-# filepnt
+# <img src="docs/icon.svg" width="36" height="36" alt=""> filepnt
 
-filepnt keeps an inventory of your folders and follows their history: what is there, what changed, what each file holds. Use it from your terminal, or through your agent. Built with Rust and SQLite.
+Inventory folders, inspect changes and plan reversible file moves from your terminal or MCP agent.
 
 Status: alpha.
 
-Part of datapnt, with [modelpnt](https://github.com/ls-ads/modelpnt), [specpnt](https://github.com/ls-ads/specpnt), [gridpnt](https://github.com/ls-ads/gridpnt) and [storypnt](https://github.com/ls-ads/storypnt).
+Part of [datapnt](https://datapnt.com/tools/), with [gridpnt](https://github.com/ls-ads/gridpnt), [specpnt](https://github.com/ls-ads/specpnt), [webpnt](https://github.com/ls-ads/webpnt), [storypnt](https://github.com/ls-ads/storypnt), [modelpnt](https://github.com/ls-ads/modelpnt).
 
 ![filepnt's viewer: the Index view of a small folder, listing each file's path, kind, annotation status and size, with the selected invoice's summary and tags in the detail pane below](docs/images/filepnt.svg)
 
