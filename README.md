@@ -1,6 +1,12 @@
 # <img src="docs/icon.svg" width="36" height="36" alt=""> filepnt
 
-Inventory folders, inspect changes and plan reversible file moves from your terminal or MCP agent.
+A file adapter for people and MCP agents. Search folders, track changes and plan reversible moves together.
+
+**Built for humans and agents.** Watch the file ledger update as an agent works. Mark private folders off limits and review planned moves. The goal is any agent working with any file type.
+
+**Open by default.** Datapnt lets agents act while you monitor the work. Restrict permissions, private content and spending as needed. Paid operations can be enabled by default on tools that support them. Check permissions and set a budget before starting. Content protections and required confirmations still apply.
+
+**One Rust stack.** We aim to reach every operating system and architecture, including the web through WebAssembly. See the [release assets](https://github.com/ls-ads/filepnt/releases) for current builds.
 
 Status: alpha.
 
