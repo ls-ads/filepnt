@@ -289,7 +289,9 @@ pub fn serve(inventory: &mut Inventory, permissions: Permissions) -> Result<()> 
 
 /// Tools that record events and so take an optional `message` and report
 /// what they changed (convention 7.10).
-pub(crate) const WRITES: [&str; 14] = [
+pub(crate) const WRITES: [&str; 16] = [
+    "group_file",
+    "analyze_file",
     "index",
     "start_index",
     "set_annotation",
@@ -331,7 +333,7 @@ fn hints(name: &str) -> (bool, bool, bool, bool) {
         "status" | "check" | "search" | "show_run" | "list_files" | "list_events"
         | "list_schemes" | "list_plans" | "show_plan" | "list_jobs" | "list_models"
         | "env_names" | "read_file" | "list_tasks" | "show_task" => (true, false, true, false),
-        "index" | "start_index" => (false, false, true, false),
+        "index" | "start_index" | "analyze_file" | "group_file" => (false, false, true, false),
         "plan_organization" | "revert_plan" => (false, false, false, false),
         "apply_plan" => (false, true, false, false),
         "add_job" => (false, false, false, false),
@@ -434,7 +436,8 @@ fn join(path: &str, key: &str) -> String {
 }
 
 /// Paged tools take an opaque `cursor` and answer with `next_cursor`.
-const PAGED: [&str; 7] = [
+const PAGED: [&str; 8] = [
+    "analyze_file",
     "read_file",
     "list_files",
     "search",
@@ -477,7 +480,8 @@ fn has_content(value: &Value) -> bool {
 }
 
 /// Fields that hold file content or are derived from it (convention 8.2).
-const CONTENT_FIELDS: [&str; 7] = [
+const CONTENT_FIELDS: [&str; 8] = [
+    "media",
     "summary",
     "tags",
     "standardized_tags",
@@ -672,35 +676,37 @@ fn with(mut schema: Value, key: &str, value: Value) -> Value {
 /// Every tool is always listed; the manifest does not change with launch flags (convention 7.8).
 pub(crate) fn tools() -> Value {
     let id = json!({"type":"integer","minimum":1});
-    let page = json!({"type":"string","description":"Opaque cursor from a previous next_cursor."});
+    let page = json!({"type":"string","description":"Use next_cursor."});
     let text = json!({"type":"string"});
     let limit = limits::schema(1, limits::LIST);
     let mut tools = vec![
         tool(
             "index",
-            "Snapshot metadata for the configured root's top level, or its subfolders too with recursive.",
+            "Snapshot metadata.",
             json!({"recursive":{"type":"boolean","default":false,"description":"Include subfolders in the snapshot."},
                 "quick_hash":{"type":"boolean","default":false}}),
             &[],
         ),
         tool(
             "start_index",
-            "Start a background metadata scan of the top level, or subfolders too with recursive.",
+            "Index in background.",
             json!({"recursive":{"type":"boolean","default":false}}),
             &[],
         ),
         tool(
-            "status",
-            "Summarize the inventory: files, annotation status counts, last scan, jobs and models. Call this first.",
-            json!({}),
+            "analyze_file",
+            "Analyze local media. Use retry alone with failed or tiff for a page of previous failures while the queue is idle.",
+            json!({"retry":{"enum":["failed","tiff"]},"queue":{"enum":["step","run","pause","cancel","report"]},"workers":with(limits::schema(1,limits::MEDIA_WORKERS),"default",json!(1)),"cursor":page,"limit":with(limits::schema(1,limits::BATCH),"default",json!(20))}),
             &[],
         ),
         tool(
-            "check",
-            "Report problems: database integrity, moves needing reconciliation, and model setup.",
-            json!({}),
+            "group_file",
+            "Rebuild groups or follow the queue until stopped to save estimates.",
+            json!({"follow":{"type":"boolean"},"burst_gap_ms":limits::schema(1,u32::MAX.into()),"burst_span_ms":limits::schema(1,u32::MAX.into()),"session_gap_s":limits::schema(1,u32::MAX.into())}),
             &[],
         ),
+        tool("status", "Inventory summary. Call first.", json!({}), &[]),
+        tool("check", "Check database, moves and models.", json!({}), &[]),
         tool(
             "prune",
             "Delete ledger events older than keep_days, keeping events still referenced. Cannot be undone: needs --allow-prune and confirm true.",
@@ -711,7 +717,7 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "search",
-            "Find files by freeform tag, standardized label, kind, annotation status, modification date or text. Returns compact rows.",
+            "Find files by tag, label, kind, status, date or text.",
             json!({"tag":text,"label":text,"kind":text,"text":text,
                 "status":{"enum":["current","stale","missing","private","sensitive"]},
                 "modified_after":{"type":"string","description":"YYYY-MM-DD"},
@@ -721,14 +727,16 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "annotate_files",
-            "Run summarize, tag and classify over many files after one index refresh (unless skip_indexing). With model caller, returns prepared excerpts; submit each with submit_task.",
-            json!({"model":{"type":"string","description":"Registered model profile, or caller."},
+            "Batch tasks. Submit caller results with submit_task.",
+            json!({"model":{"type":"string","description":"Profile or caller."},
                 "tasks":{"type":"string","default":"summarize,tag,classify"},
-                "pending":{"type":"boolean","default":false,"description":"Only files whose annotation is missing, stale, or incomplete."},
+                "concurrency":with(limits::schema(1,limits::PHOTO_CONCURRENCY),"default",json!(1)),
+                "photos":{"type":"boolean","default":false,"description":"Still VLM only."},
+                "pending":{"type":"boolean","default":false,"description":"Missing or stale fields only."},
                 "recursive":{"type":"boolean","default":false},"skip_indexing":{"type":"boolean","default":false},
                 "cursor":page,"limit":with(limits::schema(1, limits::BATCH), "default", json!(20)),
                 "budget_tokens":{"type":"integer","minimum":1,"maximum":limits::BUDGET_TOKENS,
-                    "description":"Stop once the registered model has used this many tokens."}}),
+                    "description":"Token budget."}}),
             &["model"],
         ),
         tool(
@@ -739,8 +747,8 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "list_files",
-            "Page through the completed inventory. Pass fields to get compact rows.",
-            json!({"cursor":page,"limit":limit,"fields":{"type":"array","items":{"enum":["path","kind","bytes","modified_date","sensitive","metadata","annotation","annotation_status","summary","tags","standardized_tags"]}}}),
+            "Page through indexed files.",
+            json!({"cursor":page,"limit":limit,"fields":{"type":"array","items":{"enum":["path","kind","bytes","modified_date","sensitive","metadata","annotation","annotation_status","summary","tags","standardized_tags","media"]}}}),
             &[],
         ),
         tool(
@@ -775,7 +783,7 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "revert_plan",
-            "Index the root and plan the reversal of an applied plan as a new plan. Nothing moves until apply_plan runs it.",
+            "Preview reversal. Nothing moves until apply_plan.",
             json!({"plan_id":id}),
             &["plan_id"],
         ),
@@ -795,43 +803,29 @@ pub(crate) fn tools() -> Value {
         ),
         tool(
             "standardize_tags",
-            "Group current freeform tags across the inventory and assign standardized labels.",
-            json!({"model":{"type":"string","description":"Registered model, or caller to prepare the mapping task."},
+            "Standardize freeform tags.",
+            json!({"model":{"type":"string","description":"Profile or caller."},
                 "budget_tokens":{"type":"integer","minimum":1,"maximum":limits::BUDGET_TOKENS,
-                    "description":"Stop between batches once the registered model has used this many tokens."}}),
+                    "description":"Token budget."}}),
             &["model"],
         ),
-        tool(
-            "list_tasks",
-            "List the model tasks filepnt runs with a registered model or prepares for the caller.",
-            json!({}),
-            &[],
-        ),
+        tool("list_tasks", "List predefined tasks.", json!({}), &[]),
         tool(
             "show_task",
-            "Show a task's prompt and output schema. File tasks may be combined with commas, as they are sent together.",
+            "Show task prompt and schema.",
             json!({"task":{"type":"string","description":"A task from list_tasks, or summarize, tag and classify joined by commas."}}),
             &["task"],
         ),
     ];
     for (name, description) in [
-        (
-            "summarize_file",
-            "Prepare a bounded summary task or run it with a registered model and save its result.",
-        ),
-        (
-            "tag_file",
-            "Prepare a bounded tagging task or run it with a registered model and save its result.",
-        ),
-        (
-            "classify_file",
-            "Prepare binary sexual-content and private-information classification or run it with a registered model.",
-        ),
+        ("summarize_file", "Prepare or run summarization."),
+        ("tag_file", "Prepare or run tagging."),
+        ("classify_file", "Prepare or run privacy classification."),
     ] {
         tools.push(tool(
             name,
             description,
-            json!({"file_id":id,"model":{"type":"string","description":"Registered model profile, or caller."},
+            json!({"file_id":id,"model":{"type":"string","description":"Profile or caller."},
                 "recursive":{"type":"boolean","default":false},
                 "skip_indexing":{"type":"boolean","default":false}}),
             &["file_id", "model"],
@@ -1403,6 +1397,33 @@ fn dispatch_call(inventory: &mut Inventory, name: &str, arguments: &Value) -> Re
             inventory.scan_with_scope(&actor(), boolean("recursive")?)
         }
         Some("start_index") => inventory.start_index(&actor(), boolean("recursive")?),
+        Some("group_file") if boolean("follow")? => {
+            anyhow::ensure!(
+                ["burst_gap_ms", "burst_span_ms", "session_gap_s"]
+                    .iter()
+                    .all(|k| arguments.get(*k).is_none()),
+                "follow uses the saved grouping timing"
+            );
+            crate::groups::checkpoint::follow(inventory)
+        }
+        Some("group_file") => crate::groups::group(
+            inventory,
+            &actor(),
+            crate::groups::Timing {
+                burst_gap_ms: integer("burst_gap_ms", 2000, 1, u32::MAX.into())? as u32,
+                burst_span_ms: integer("burst_span_ms", 30000, 1, u32::MAX.into())? as u32,
+                session_gap_s: integer("session_gap_s", 1800, 1, u32::MAX.into())? as u32,
+            },
+        ),
+        Some("analyze_file") => crate::media::analyze(
+            inventory,
+            cursor()?,
+            integer("limit", 20, 1, limits::BATCH)? as u32,
+            integer("workers", 1, 1, limits::MEDIA_WORKERS)? as u32,
+            arguments.get("queue").and_then(Value::as_str),
+            arguments.get("retry").and_then(Value::as_str),
+            &actor(),
+        ),
         Some("status") => inventory.status(),
         Some("check") => inventory.check(),
         Some("prune") => {
@@ -1546,6 +1567,16 @@ mod tests {
             expected.insert((tool.into(), "limit".into()), (1, limits::LIST));
         }
         for (tool, property, bounds) in [
+            ("analyze_file", "limit", (1, limits::BATCH)),
+            ("analyze_file", "workers", (1, limits::MEDIA_WORKERS)),
+            ("group_file", "burst_gap_ms", (1, u32::MAX.into())),
+            ("group_file", "burst_span_ms", (1, u32::MAX.into())),
+            ("group_file", "session_gap_s", (1, u32::MAX.into())),
+            (
+                "annotate_files",
+                "concurrency",
+                (1, limits::PHOTO_CONCURRENCY),
+            ),
             ("annotate_files", "limit", (1, limits::BATCH)),
             (
                 "annotate_files",

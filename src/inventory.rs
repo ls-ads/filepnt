@@ -68,8 +68,8 @@ pub fn containing(database: &Path, folder: &Path) -> Result<Option<PathBuf>> {
         .max_by_key(|root| root.components().count()))
 }
 
-/// Open a database only to read its schema: immutable, so SQLite writes no
-/// journal, WAL or shared-memory file beside it (A17).
+/// Join a live WAL read-only so committed schema changes are visible.
+/// Without both sidecars, use immutable mode to avoid creating them (A17).
 fn read_only(database: &Path) -> Result<Connection> {
     let mut uri = String::from("file:");
     let path = database.to_string_lossy();
@@ -90,7 +90,16 @@ fn read_only(database: &Path) -> Result<Connection> {
             _ => uri.push(ch),
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
+    let sidecar = |suffix: &str| {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        fs::symlink_metadata(name).is_ok_and(|m| m.is_file() && !policy::linked(&m))
+    };
+    uri.push_str(if sidecar("-wal") && sidecar("-shm") {
+        "?mode=ro"
+    } else {
+        "?mode=ro&immutable=1"
+    });
     Ok(Connection::open_with_flags(
         uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -291,24 +300,34 @@ pub(crate) fn platform_metadata(path: &Path, metadata: &fs::Metadata) -> Value {
 
 impl Inventory {
     pub fn open(database: &Path, root: &Path) -> Result<Self> {
-        Self::open_with(database, root, true)
+        Self::open_with(database, Some(root), true)
     }
 
     /// Open for an agent: an inventory an earlier filepnt made is refused
     /// rather than upgraded, so starting `filepnt mcp` changes nothing of the
     /// person's (MCP-002).
     pub fn open_for_agent(database: &Path, root: &Path) -> Result<Self> {
-        Self::open_with(database, root, false)
+        Self::open_with(database, Some(root), false)
     }
 
-    fn open_with(database: &Path, root: &Path, upgrade: bool) -> Result<Self> {
-        let root = root.canonicalize().context("resolve inventory root")?;
-        if policy::private_storage(&root) {
-            bail!("private result storage cannot be inventoried");
-        }
-        if !root.is_dir() {
-            bail!("inventory root must be a directory");
-        }
+    /// A terminal-only inventory connection. An empty key never names a file root.
+    pub(crate) fn viewer_all(database: &Path) -> Result<Self> {
+        Self::open_with(database, None, true)
+    }
+
+    fn open_with(database: &Path, folder: Option<&Path>, upgrade: bool) -> Result<Self> {
+        let root = if let Some(root) = folder {
+            let root = root.canonicalize().context("resolve inventory root")?;
+            if policy::private_storage(&root) {
+                bail!("private result storage cannot be inventoried");
+            }
+            if !root.is_dir() {
+                bail!("inventory root must be a directory");
+            }
+            root
+        } else {
+            PathBuf::new()
+        };
         let name = database
             .file_name()
             .context("database must have a filename")?;
@@ -327,7 +346,7 @@ impl Inventory {
         if policy::private_storage(&database) {
             bail!("private result storage cannot be used as an inventory database");
         }
-        if database.starts_with(&root) {
+        if folder.is_some() && database.starts_with(&root) {
             bail!("database must be outside the inventory root");
         }
         if policy::sensitivity(Path::new(name)).is_some() {
@@ -645,6 +664,15 @@ impl Inventory {
     }
 
     fn snapshot(&mut self, run: i64, actor: &str, recursive: bool) -> Result<u64> {
+        let mut progress = crate::progress::Progress::start(
+            self,
+            if actor == "scheduler" {
+                crate::progress::Job::ScheduledIndex
+            } else {
+                crate::progress::Job::Index
+            },
+            None,
+        );
         // The person's scan is where a file's records follow it (AUG-007).
         let person = crate::annotations::is_person(actor) && !self.agent;
         let before = if person {
@@ -837,6 +865,7 @@ impl Inventory {
                     attributes.to_string()
                 ])?;
                 count += 1;
+                progress.step(false);
             }
         }
         let separator = std::path::MAIN_SEPARATOR_STR;
@@ -1023,7 +1052,18 @@ impl Inventory {
         self.records(after, Some(limit + 1), &mut privacy, |record| {
             records.push(match fields {
                 None => record.default_view(&vocabulary),
-                Some(fields) => record.select(fields, &vocabulary),
+                Some(fields) => {
+                    let mut result = record.select(fields, &vocabulary);
+                    if !record.private
+                        && !record.sensitive
+                        && fields.iter().any(|f| f == "media")
+                        && !(self.agent && self.blind)
+                        && let Some(summary) = crate::properties::summary(self, record.id, false)?
+                    {
+                        result["media"] = summary;
+                    }
+                    result
+                }
             });
             Ok(true)
         })?;
@@ -1156,6 +1196,9 @@ impl Inventory {
             "models": crate::models::list()?,
             "database": self.database,
         });
+        if let Some(progress) = crate::media_queue::status(self)? {
+            status["media_queue"] = progress;
+        }
         // Records of the person's fields waiting for the person to say which
         // file is theirs (AUG-007); only the person is told.
         if person && !self.agent {
@@ -1204,6 +1247,7 @@ impl Inventory {
     }
 
     pub fn prune(&self, keep_days: u32, vacuum: bool) -> Result<Value> {
+        let _progress = crate::progress::Progress::start(self, crate::progress::Job::Prune, None);
         crate::limits::check(
             "keep_days",
             u64::from(keep_days),
@@ -1239,6 +1283,45 @@ impl Inventory {
         Ok(json!({"deleted":deleted,"kept_days":keep_days,"vacuumed":vacuum}))
     }
 
+    /// Apply the same privacy filtering to terminal and API history.
+    pub(crate) fn history_row(
+        row: &rusqlite::Row<'_>,
+        root: &std::path::Path,
+        privacy: &mut Privacy,
+    ) -> Result<Value> {
+        let before: Option<String> = row.get(6)?;
+        let after: Option<String> = row.get(7)?;
+        let path: Option<String> = row.get(4)?;
+        let private = match &path {
+            Some(path) => privacy.file_root(&root.join(path))?.is_some(),
+            None => false,
+        };
+        let metadata = |text: Option<String>| -> Result<Option<Value>> {
+            let mut value = text
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?;
+            if let Some(value) = value.as_mut().and_then(Value::as_object_mut) {
+                value.remove("quick_hash");
+                if private {
+                    value.remove("format");
+                }
+            }
+            Ok(value)
+        };
+        Ok(json!({
+            "event_id": row.get::<_, i64>(0)?,
+            "run_id": row.get::<_, i64>(1)?,
+            "actor": row.get::<_, String>(2)?,
+            "kind": row.get::<_, String>(3)?,
+            "path": path,
+            "time": row.get::<_, String>(5)?,
+            "before": metadata(before)?,
+            "after": metadata(after)?,
+            "message": row.get::<_, Option<String>>(8)?,
+        }))
+    }
+
     /// Events newest first; `before` is the last event_id of the previous
     /// page, or 0 for the first.
     pub fn history(&self, before: i64, limit: u32) -> Result<Value> {
@@ -1252,37 +1335,7 @@ impl Inventory {
         let mut rows = statement.query(params![self.root_key, before, limit + 1])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            let before: Option<String> = row.get(6)?;
-            let after: Option<String> = row.get(7)?;
-            let path: Option<String> = row.get(4)?;
-            let private = match &path {
-                Some(path) => privacy.file_root(&self.root.join(path))?.is_some(),
-                None => false,
-            };
-            let metadata = |text: Option<String>| -> Result<Option<Value>> {
-                let mut value = text
-                    .as_deref()
-                    .map(serde_json::from_str::<Value>)
-                    .transpose()?;
-                if let Some(value) = value.as_mut().and_then(Value::as_object_mut) {
-                    value.remove("quick_hash");
-                    if private {
-                        value.remove("format");
-                    }
-                }
-                Ok(value)
-            };
-            events.push(json!({
-                "event_id": row.get::<_, i64>(0)?,
-                "run_id": row.get::<_, i64>(1)?,
-                "actor": row.get::<_, String>(2)?,
-                "kind": row.get::<_, String>(3)?,
-                "path": path,
-                "time": row.get::<_, String>(5)?,
-                "before": metadata(before)?,
-                "after": metadata(after)?,
-                "message": row.get::<_, Option<String>>(8)?,
-            }));
+            events.push(Self::history_row(row, &self.root, &mut privacy)?);
         }
         let more = events.len() > limit as usize;
         events.truncate(limit as usize);
@@ -1307,6 +1360,7 @@ const FIELDS: &[&str] = &[
     "summary",
     "tags",
     "standardized_tags",
+    "media",
 ];
 
 pub(crate) struct Record {

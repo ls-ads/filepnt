@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS file_annotations (
     data TEXT NOT NULL,
     recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS photo_inference (
+    cache_key TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    result TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tag_vocabulary (
     tag TEXT PRIMARY KEY,
     label TEXT NOT NULL
@@ -62,7 +67,7 @@ impl Deref for Vocabulary {
     }
 }
 
-const PRIVATE_STORE: &str = "annotations.sqlite3";
+pub(crate) const PRIVATE_STORE: &str = "annotations.sqlite3";
 
 /// Memoizes private-folder lookups for the duration of one operation. Never
 /// keep one across requests: a folder can be marked private at any time.

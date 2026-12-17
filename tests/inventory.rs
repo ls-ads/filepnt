@@ -1808,7 +1808,7 @@ fn commands_come_first_and_the_folder_follows() {
     };
     let root = fixture.path("");
 
-    // Bare filepnt prints usage and exits 2.
+    // Without a terminal bare filepnt gives usage instead of opening the TUI.
     let bare = json_command().output().unwrap();
     assert_eq!(bare.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bare.stderr).contains("Usage"));
@@ -1824,7 +1824,7 @@ fn commands_come_first_and_the_folder_follows() {
     // `filepnt DIR` is the viewer, which needs a terminal.
     let viewer = filepnt().arg(&root).output().unwrap();
     assert!(
-        String::from_utf8_lossy(&viewer.stderr).contains("view requires an interactive terminal")
+        String::from_utf8_lossy(&viewer.stderr).contains("TUI requires an interactive terminal")
     );
 
     // Verb, then folder, then ids; global flags go before or after.
@@ -3815,6 +3815,28 @@ fn mcp_at_the_default_location_creates_no_folder_and_refuses_any_call() {
         "{text}"
     );
     assert!(!home.exists(), "the server created the data folder");
+}
+
+#[test]
+fn agent_sees_schema_changes_committed_in_a_live_wal() {
+    let f = Fixture::new();
+    f.run("index");
+    let path = f.0.join("inventory.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE content_checked; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let sql: String = include_str!("../src/schema.sql")
+        .split(';')
+        .find(|s| s.contains("CREATE TABLE IF NOT EXISTS content_checked "))
+        .unwrap()
+        .to_owned();
+    db.execute_batch(&sql).unwrap();
+    let result = f.mcp_response(&[], "status", json!({}));
+    assert_ne!(result["result"]["isError"], true, "{result}");
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); DROP TABLE content_checked;")
+        .unwrap();
+    let refused = f.mcp_response(&[], "status", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
 }
 
 #[test]

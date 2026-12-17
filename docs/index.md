@@ -20,7 +20,19 @@ Registered MCP annotations and tag standardization share the allowance across pr
 
 This guards admission. Provider tokenization, hidden tokens and prices vary, and a dispatched call can exceed the estimate. Use a provider limit to control actual charges. CLI runs and work performed by the calling agent are outside this allowance. Folder `--budget-tokens` remains a separate per-run threshold checked between requests.
 
+## Browser terminal
+
+[Open the Filepnt terminal](https://datapnt.com/playground/filepnt/) to inspect an imported file list. The Rust WebAssembly viewer shows the Index, Activity and Plans from a snapshot. It flags names such as `.env` using Filepnt’s path rules. A name check cannot detect secrets in a file or infer a private folder marker.
+
+Choose a small folder with a few documents and images. The picker supplies the selected file list to the viewer. Try a folder with a file named cover.png for the search example.
+
+Use `2gt` for Index, `j` and `k` to move, or type `:2` and press Enter to jump to the second row. Search with `/cover` and Enter. Press Tab to focus details, `gt` to change views or `?` for help. When activity is absent, the viewer labels the imported rows as browser imports. Ctrl-L redraws the snapshot.
+
+The browser viewer cannot scan arbitrary paths, move files, dispatch models or supervise desktop jobs. Use the installed viewer for the live Monitor and the P and U model controls.
+
 ## Guides
+
+- [Local media analysis](media.md)
 
 - [ignore and sensitive](ignore-and-sensitive.md)
 - [install](install.md)

@@ -62,6 +62,7 @@ pub(crate) struct Model {
     pub endpoint: String,
     pub model_id: String,
     pub key_env: Option<String>,
+    pub modelpnt_key: bool,
     pub env_file: Option<String>,
     pub private: bool,
 }
@@ -151,6 +152,11 @@ impl Config {
             models::validate_endpoint(&model.endpoint)
                 .with_context(|| format!("model {}", model.name))?;
             validate_model_id(&model.model_id)?;
+            ensure!(
+                !model.modelpnt_key
+                    || (model.private && model.key_env.is_none() && model.env_file.is_none()),
+                "modelpnt_key requires a private profile without key_env or env_file"
+            );
             if let Some(var) = &model.key_env {
                 validate_key_env(var)?;
             }
@@ -187,6 +193,7 @@ impl Config {
             let earlier = before.model(&model.name);
             let same_target = earlier.is_some_and(|earlier| {
                 earlier.private
+                    && earlier.modelpnt_key == model.modelpnt_key
                     && (
                         &earlier.endpoint,
                         &earlier.model_id,
@@ -203,8 +210,14 @@ impl Config {
                 grants.push((
                     model.name.clone(),
                     format!(
-                        "Allow model profile {} at {} to read private documents?",
-                        model.name, model.endpoint
+                        "Allow model profile {} at {} to read private documents{}?",
+                        model.name,
+                        model.endpoint,
+                        if model.modelpnt_key {
+                            " with Modelpnt’s endpoint credential"
+                        } else {
+                            ""
+                        }
                     ),
                 ));
             }
@@ -369,6 +382,7 @@ pub(crate) fn parse(text: &str) -> Result<Config> {
                         name,
                         endpoint: String::new(),
                         model_id: String::new(),
+                        modelpnt_key: false,
                         key_env: None,
                         env_file: None,
                         private: false,
@@ -415,6 +429,9 @@ pub(crate) fn parse(text: &str) -> Result<Config> {
                         model.model_id = value.to_owned();
                         models_seen[*index].2 = true;
                     }
+                    "modelpnt_key" => {
+                        model.modelpnt_key = yes_no(value).context("modelpnt_key is yes or no")?
+                    }
                     "key_env" => model.key_env = Some(value.to_owned()).filter(|v| !v.is_empty()),
                     "env_file" => model.env_file = Some(value.to_owned()).filter(|v| !v.is_empty()),
                     "private" => {
@@ -422,7 +439,7 @@ pub(crate) fn parse(text: &str) -> Result<Config> {
                             .with_context(|| format!("line {number}: private is yes or no"))?
                     }
                     other => bail!(
-                        "line {number}: `{other}` is not a model setting; use endpoint, model, key_env, env_file or private"
+                        "line {number}: `{other}` is not a model setting; use endpoint, model, key_env, modelpnt_key, env_file or private"
                     ),
                 }
             }
@@ -494,6 +511,9 @@ pub(crate) fn render(config: &Config) -> String {
         ));
         if let Some(var) = &model.key_env {
             text.push_str(&format!("key_env = {var}\n"));
+        }
+        if model.modelpnt_key {
+            text.push_str("modelpnt_key = yes\n");
         }
         if let Some(file) = &model.env_file {
             text.push_str(&format!("env_file = {file}\n"));
@@ -577,6 +597,7 @@ fn migrate(config: &mut Config) -> Result<bool> {
                 name: row.get(0)?,
                 endpoint: row.get(1)?,
                 model_id: row.get(2)?,
+                modelpnt_key: false,
                 key_env: row.get(3)?,
                 env_file: row.get(4)?,
                 private: row.get::<_, bool>(5)? && keep_private,
@@ -701,7 +722,7 @@ pub(crate) fn findings(only: Option<&str>) -> Result<Vec<Value>> {
 
 fn model_json(model: &Model) -> Value {
     json!({"name":model.name,"endpoint":model.endpoint,"model_id":model.model_id,
-        "key_env":model.key_env,"env_file":model.env_file,"private":model.private})
+        "key_env":model.key_env,"modelpnt_key":model.modelpnt_key.then_some(true),"env_file":model.env_file,"private":model.private})
 }
 
 fn folder_json(folder: &Folder) -> Value {
@@ -750,6 +771,7 @@ pub(crate) struct ModelSettings<'a> {
     pub endpoint: Option<&'a str>,
     pub model_id: Option<&'a str>,
     pub key_env: Option<&'a str>,
+    pub modelpnt_key: bool,
     pub env_file: Option<&'a Path>,
     pub private: Option<bool>,
 }
@@ -758,6 +780,7 @@ impl ModelSettings<'_> {
     fn is_empty(&self) -> bool {
         self.endpoint.is_none()
             && self.model_id.is_none()
+            && !self.modelpnt_key
             && self.key_env.is_none()
             && self.env_file.is_none()
             && self.private.is_none()
@@ -841,12 +864,18 @@ pub(crate) fn set_model(name: &str, settings: ModelSettings) -> Result<Value> {
     let private = settings
         .private
         .unwrap_or_else(|| existing.as_ref().is_some_and(|existing| existing.private));
+    let modelpnt_key = settings.modelpnt_key
+        || (private
+            && settings.key_env.is_none()
+            && settings.env_file.is_none()
+            && existing.as_ref().is_some_and(|m| m.modelpnt_key));
     let model = Model {
+        modelpnt_key,
         name: name.to_owned(),
         endpoint,
         model_id,
-        key_env,
-        env_file,
+        key_env: if modelpnt_key { None } else { key_env },
+        env_file: if modelpnt_key { None } else { env_file },
         private,
     };
     let mut after = before.clone();

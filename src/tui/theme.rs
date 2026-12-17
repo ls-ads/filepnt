@@ -10,10 +10,12 @@
 //! of it. Whatever is set is then fitted to what the terminal
 //! can show, down to no colour at all under `NO_COLOR`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use ratatui::style::{Color, Modifier, Style};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::folders;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,6 +284,7 @@ impl Theme {
 /// file, fitted to the terminal filepnt was started in. With it, what is
 /// wrong with the file, if anything: the default is used then, and the
 /// person is told why rather than kept from their work.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load() -> (Theme, Option<String>) {
     let var = |name: &str| std::env::var(name).ok();
     let depth = detect_depth(&var);
@@ -297,11 +300,13 @@ pub fn load() -> (Theme, Option<String>) {
 
 /// Where the viewer reads its colours: `colors.ini` in the per-user config
 /// folder (convention 11).
+#[cfg(not(target_arch = "wasm32"))]
 fn colors_path() -> Option<std::path::PathBuf> {
     folders::config_dir().ok().map(|dir| dir.join("colors.ini"))
 }
 
 /// The theme the file at `path` sets; the default when there is no file.
+#[cfg(not(target_arch = "wasm32"))]
 fn read_colors(path: &Path) -> Result<Theme, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse_colors(&text).map_err(|problem| format!("{}: {problem}", path.display())),

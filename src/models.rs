@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::config;
 
 pub(crate) const CALLER: &str = "caller";
-pub(crate) const CONVERTERS: &[&str] = &["pdftotext", "tesseract"];
+pub(crate) const CONVERTERS: &[&str] = &["pdftotext", "tesseract", "ffprobe", "ffmpeg", "exiftool"];
 
 /// A registered OpenAI-compatible chat completions endpoint on loopback.
 pub(crate) struct Profile {
@@ -18,6 +18,7 @@ pub(crate) struct Profile {
     pub endpoint: String,
     pub model_id: String,
     pub api_key_env: Option<String>,
+    pub modelpnt_key: bool,
     pub env_file: Option<PathBuf>,
 }
 
@@ -94,7 +95,7 @@ pub(crate) fn select(name: &str, protected: bool) -> Result<Profile> {
         !protected || model.private,
         "model {name} is not registered as private"
     );
-    if protected {
+    if protected || model.modelpnt_key {
         require_trusted()?;
     }
     Ok(Profile {
@@ -102,6 +103,7 @@ pub(crate) fn select(name: &str, protected: bool) -> Result<Profile> {
         endpoint: validate_endpoint(&model.endpoint)?,
         model_id: model.model_id.clone(),
         api_key_env: model.key_env.clone(),
+        modelpnt_key: model.modelpnt_key,
         env_file: model.env_file.as_ref().map(PathBuf::from),
     })
 }

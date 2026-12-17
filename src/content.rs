@@ -101,11 +101,11 @@ fn extension(path: &Path) -> String {
 
 pub fn kind(path: &Path) -> &'static str {
     match extension(path).as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "tiff" | "tif" | "heic" | "avif" | "gif" | "bmp" => {
-            "image"
-        }
+        "jpg" | "jpeg" | "png" | "webp" | "tiff" | "tif" | "heic" | "heif" | "cr2" | "cr3"
+        | "dng" | "nef" | "arw" | "raf" | "avif" | "gif" | "bmp" => "image",
         "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" => "audio",
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => "video",
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "3gp" | "3g2" => "video",
+        "xmp" | "aae" => "sidecar",
         "zip" | "tar" | "gz" | "bz2" | "xz" | "rar" | "7z" => "archive",
         "pdf" | "docx" | "odt" | "pptx" | "xlsx" | "epub" | "txt" | "md" | "csv" | "rtf"
         | "html" | "htm" | "rst" | "tsv" => "document",
@@ -128,6 +128,10 @@ pub fn format_metadata(root: &Path, path: &Path, sensitive: bool) -> Value {
     else {
         return Value::Null;
     };
+    exif_summary(&exif)
+}
+
+pub(crate) fn exif_summary(exif: &exif::Exif) -> Value {
     let text = |tag| {
         let field = exif.get_field(tag, exif::In::PRIMARY)?;
         let exif::Value::Ascii(values) = &field.value else {
@@ -278,7 +282,16 @@ fn convert_with(
     executable: &Path,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> Result<String> {
-    use std::io::Write;
+    let output = pipe(std::io::Cursor::new(data), executable, args, MAX_TEXT, 15)?;
+    Ok(String::from_utf8(output)?)
+}
+pub(crate) fn pipe(
+    data: impl Read + Send,
+    executable: &Path,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    max: usize,
+    seconds: u64,
+) -> Result<Vec<u8>> {
     let mut command = Command::new(executable);
     command.env_clear().current_dir(std::env::temp_dir());
     for name in [
@@ -310,16 +323,16 @@ fn convert_with(
         .context("converter output unavailable")?;
     let started = Instant::now();
     std::thread::scope(|scope| {
-        let send = scope.spawn(move || input.write_all(&data));
+        let send = scope.spawn(move || std::io::copy(&mut { data }, &mut input));
         let receive = scope.spawn(move || {
-            let mut output = output.take(MAX_TEXT as u64 + 1);
-            let mut text = String::new();
-            output.read_to_string(&mut text).map(|_| text)
+            let mut output = output.take(max as u64 + 1);
+            let mut text = Vec::new();
+            output.read_to_end(&mut text).map(|_| text)
         });
         let status = loop {
             match process.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if started.elapsed() < Duration::from_secs(15) => {
+                Ok(None) if started.elapsed() < Duration::from_secs(seconds) => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
                 _ => {
@@ -335,7 +348,7 @@ fn convert_with(
         let output = receive
             .join()
             .map_err(|_| anyhow::anyhow!("converter output failed"))??;
-        if !status?.success() || output.len() > MAX_TEXT {
+        if !status?.success() || output.len() > max {
             bail!("converter failed or exceeded its output budget");
         }
         Ok(output)
@@ -364,6 +377,7 @@ pub(crate) fn contains_secret(text: &str) -> bool {
 /// previous value for the same revision.
 #[derive(Default)]
 pub(crate) struct Update {
+    pub photo_recipe: Option<String>,
     pub summary: Option<String>,
     pub tags: Option<Vec<String>>,
     pub sexual_content: Option<bool>,
@@ -404,6 +418,7 @@ impl Annotation {
                 sexual_content,
                 private_info: self.private_info,
                 expect_version: None,
+                photo_recipe: None,
                 replaceable: None,
             },
         ))
@@ -1005,7 +1020,10 @@ impl Inventory {
         let fields = data
             .as_object_mut()
             .context("annotation must be an object")?;
-        let author = json!({"actor":actor,"profile":profile,"model":model});
+        let mut author = json!({"actor":actor,"profile":profile,"model":model});
+        if let Some(recipe) = update.photo_recipe {
+            author["photo_recipe"] = json!(recipe);
+        }
         let mut written = Vec::new();
         if let Some(summary) = update.summary {
             fields.insert("summary".into(), json!(summary.trim()));
@@ -1057,18 +1075,61 @@ impl Inventory {
 }
 
 fn make_image(input: &[u8]) -> Result<Value> {
-    use base64::Engine;
-    use image::{ImageReader, codecs::jpeg::JpegEncoder};
-    let mut reader = ImageReader::new(std::io::Cursor::new(input)).with_guessed_format()?;
+    image_sample(input, 768, 75)
+}
+
+pub(crate) fn decode_image(input: &[u8]) -> Result<image::DynamicImage> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(input)).with_guessed_format()?;
+    // TIFF-based RAW containers still require the registered preview path.
+    ensure!(
+        reader.format() != Some(image::ImageFormat::Tiff),
+        "TIFF requires a matching still extension"
+    );
+    decode_bounded(reader)
+}
+
+pub(crate) fn decode_tiff<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+) -> Result<image::DynamicImage> {
+    decode_bounded(image::ImageReader::with_format(
+        input,
+        image::ImageFormat::Tiff,
+    ))
+}
+
+fn decode_bounded<R: std::io::BufRead + std::io::Seek>(
+    mut reader: image::ImageReader<R>,
+) -> Result<image::DynamicImage> {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(80 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode()?.thumbnail(768, 768).to_rgb8();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits.clone());
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    limits.check_dimensions(decoder.dimensions().0, decoder.dimensions().1)?;
+    limits.reserve(decoder.total_bytes())?;
+    let orientation = decoder.orientation()?;
+    let mut decoded = image::DynamicImage::from_decoder(decoder)?;
+    decoded.apply_orientation(orientation);
+    Ok(decoded)
+}
+pub(crate) fn image_sample(input: &[u8], edge: u32, quality: u8) -> Result<Value> {
+    encode_sample(decode_image(input)?, edge, quality)
+}
+pub(crate) fn encode_sample(decoded: image::DynamicImage, edge: u32, quality: u8) -> Result<Value> {
+    use base64::Engine;
+    use image::codecs::jpeg::JpegEncoder;
+    let image = decoded.thumbnail(edge, edge).to_rgb8();
     let mut output = Vec::new();
-    JpegEncoder::new_with_quality(&mut output, 75).encode_image(&image)?;
-    if output.len() > 512 * 1024 {
+    JpegEncoder::new_with_quality(&mut output, quality).encode_image(&image)?;
+    if output.len()
+        > if edge > 768 {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        }
+    {
         bail!("image sample exceeds size limit");
     }
     Ok(json!({"type":"image","mimeType":"image/jpeg",

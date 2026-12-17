@@ -97,7 +97,7 @@ fn config_text(fixture: &Fixture) -> String {
 // IFACE-002 -----------------------------------------------------------------
 
 #[test]
-fn view_without_a_terminal_is_refused_as_the_bare_folder_is() {
+fn root_viewer_requires_a_terminal_and_view_is_removed() {
     let fixture = Fixture::new();
     fs::write(fixture.path("a.txt"), "first").unwrap();
     let filepnt = || {
@@ -108,20 +108,27 @@ fn view_without_a_terminal_is_refused_as_the_bare_folder_is() {
             .stdin(Stdio::null());
         command
     };
-    let view = filepnt()
+    let removed = filepnt()
         .arg("view")
         .arg(fixture.path(""))
         .output()
         .unwrap();
-    let bare = filepnt().arg(fixture.path("")).output().unwrap();
-    assert!(!view.status.success(), "{view:?}");
-    assert_eq!(view.status.code(), bare.status.code());
-    assert_eq!(
-        stderr(&view),
-        "filepnt: view requires an interactive terminal\n"
+    assert_eq!(removed.status.code(), Some(2));
+    let help = filepnt().arg("--help").output().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&help.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("view"))
     );
-    assert_eq!(stderr(&view), stderr(&bare));
-    assert!(view.stdout.is_empty(), "{view:?}");
+    for opts in [vec![], vec!["--monitor"], vec!["--media"]] {
+        let bare = filepnt().arg(fixture.path("")).args(opts).output().unwrap();
+        assert!(!bare.status.success());
+        assert!(
+            stderr(&bare).contains("TUI requires an interactive terminal"),
+            "{bare:?}"
+        );
+        assert!(bare.stdout.is_empty());
+    }
 }
 
 // IFACE-003 / PRIV-004 (folder) ----------------------------------------------

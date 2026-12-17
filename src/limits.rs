@@ -10,6 +10,8 @@ pub(crate) const LIST: u64 = 100;
 pub(crate) const MESSAGE: u64 = 1_000;
 /// Files in one annotation batch.
 pub(crate) const BATCH: u64 = 500;
+pub(crate) const MEDIA_WORKERS: u64 = 4;
+pub(crate) const PHOTO_CONCURRENCY: u64 = 16;
 /// Days of history `prune` may keep.
 pub(crate) const KEEP_DAYS: u64 = 36_500;
 /// Minutes between scheduled scans.

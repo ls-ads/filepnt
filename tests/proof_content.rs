@@ -1025,6 +1025,8 @@ const STRING_ARGUMENTS: &[&str] = &[
     "modified_before",
     "order",
     "path",
+    "queue",
+    "retry",
     "revision",
     "scheme",
     "status",
@@ -1055,6 +1057,17 @@ fn no_tool_or_command_takes_a_free_prompt() {
     let mut strings = std::collections::BTreeSet::new();
     for tool in listed["result"]["tools"].as_array().unwrap() {
         for (name, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+            if name == "retry" {
+                assert_eq!(tool["name"], "analyze_file");
+                assert_eq!(schema["enum"], json!(["failed", "tiff"]));
+            }
+            if name == "queue" {
+                assert_eq!(tool["name"], "analyze_file");
+                assert_eq!(
+                    schema["enum"],
+                    json!(["step", "run", "pause", "cancel", "report"])
+                );
+            }
             let lower = name.to_ascii_lowercase();
             assert!(
                 !["prompt", "instruction", "system", "question"]

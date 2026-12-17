@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_finished INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS media_queue (
+    root BLOB PRIMARY KEY,
+    progress TEXT NOT NULL
+);
+-- Derived dashboard totals only. No per-file evidence or membership data.
+CREATE TABLE IF NOT EXISTS media_preview (
+    root BLOB PRIMARY KEY,
+    scan INTEGER NOT NULL,
+    tools TEXT NOT NULL,
+    processed INTEGER NOT NULL,
+    elapsed_ms INTEGER NOT NULL,
+    through_id INTEGER NOT NULL,
+    summary TEXT NOT NULL
+);
 CREATE TEMP TABLE pending (
     native_path BLOB PRIMARY KEY,
     path TEXT NOT NULL,

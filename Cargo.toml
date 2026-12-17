@@ -6,6 +6,8 @@ license = "GPL-3.0-only"
 
 [dependencies]
 anyhow = "1"
+time = "0.3"
+keyring = "4.2"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
@@ -13,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 regex = "1"
 blake3 = "1"
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 kamadak-exif = "0.6"
 lofty = "0.26"
 zip = { version = "9", default-features = false, features = ["deflate"] }

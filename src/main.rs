@@ -4,20 +4,27 @@
 compile_error!("test-trust is a test seam and cannot be built in release; build without it");
 
 mod annotations;
+mod capture;
 mod config;
 mod content;
 mod folders;
 mod fs_scope;
+mod groups;
 mod inventory;
 mod jobs;
 mod limits;
 mod mcp;
+mod media;
+mod media_queue;
 mod model_client;
 mod models;
 mod operations;
 mod organize;
 mod paging;
 mod policy;
+mod progress;
+mod properties;
+mod similarity;
 mod standardize;
 mod supervision;
 mod tasks;
@@ -47,8 +54,8 @@ const VERSION: &str = concat!(
 #[command(
     about = "Inventory files and follow their history",
     version = VERSION,
-    subcommand_required = true,
-    after_help = "Run `filepnt DIRECTORY` or `filepnt view DIRECTORY` to open the viewer."
+    override_usage = "filepnt [OPTIONS] [DIRECTORY]\n       filepnt [OPTIONS] COMMAND [ARGS]",
+    after_help = "Run `filepnt` for all indexed folders or `filepnt DIRECTORY` for one. Add --monitor for live job progress."
 )]
 struct Args {
     /// Override the per-user SQLite database with a path outside the inventory root.
@@ -66,8 +73,14 @@ struct Args {
     /// Why: recorded with every event a writing command records.
     #[arg(long, global = true, value_name = "TEXT")]
     message: Option<String>,
+    /// Folder for the interactive viewer (defaults to all indexed folders).
+    #[arg(value_name = "DIRECTORY")]
+    directory: Option<PathBuf>,
+    /// Open Monitor to watch running jobs in the interactive viewer.
+    #[arg(long, alias = "media")]
+    monitor: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 /// The folder a command works on.
@@ -237,6 +250,36 @@ enum Command {
         #[command(flatten)]
         target: Target,
         run_id: i64,
+    },
+    /// Rebuild capture sessions and bursts and count duplicate candidates.
+    #[command(name = "internal-group")]
+    Group {
+        /// Publish preliminary counts for the active pass until it stops. No memberships are changed.
+        #[arg(long, conflicts_with_all=["burst_gap_ms","burst_span_ms","session_gap_s"])]
+        follow: bool,
+        #[command(flatten)]
+        timing: groups::Timing,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Hash indexed photographs and videos and cache local media observations.
+    #[command(name = "internal-analyze")]
+    Analyze {
+        /// Parallel media readers (1 to 4). Database writes remain serial.
+        #[arg(long, default_value_t = 1)]
+        workers: u32,
+        /// Retry only failed items (all formats or TIFF only) while the media worker is idle.
+        #[arg(long,value_parser=["failed","tiff"],conflicts_with="queue")]
+        retry: Option<String>,
+        /// Run, step, pause, cancel or report cached verification counts.
+        #[arg(long,value_parser=["step","run","pause","cancel","report"],conflicts_with="cursor")]
+        queue: Option<String>,
+        #[command(flatten)]
+        target: Target,
+        #[arg(long = "cursor", id = "cursor", default_value_t = 0)]
+        after: i64,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
     },
     /// List the latest successful inventory.
     #[command(name = "internal-files")]
@@ -442,11 +485,6 @@ enum Command {
     /// Execute an installed job (kept for jobs installed before `job run`).
     #[command(hide = true)]
     RunJob { job_id: String },
-    /// Follow events in an interactive terminal.
-    View {
-        #[command(flatten)]
-        target: Target,
-    },
     /// Serve inventory tools over local MCP stdio.
     Mcp {
         #[command(flatten)]
@@ -484,7 +522,7 @@ enum ConfigAction {
         after_help = "Examples:\n  filepnt config set local --endpoint http://127.0.0.1:8000/v1 --model MODEL_ID --key-env MODEL_API_KEY\n  filepnt config set pdftotext --path /usr/bin/pdftotext\n  filepnt config set ~/Documents --allow content\n  filepnt config set ~/Documents --deny apply --budget-tokens 50000"
     )]
     Set {
-        /// Profile name, converter name (pdftotext or tesseract), or folder.
+        /// Profile name, converter name (pdftotext, tesseract, ffmpeg, ffprobe or exiftool), or folder.
         name: String,
         /// Base URL of the chat completions API, e.g. http://127.0.0.1:8000/v1.
         #[arg(long, conflicts_with_all = ["path", "allow"])]
@@ -495,6 +533,9 @@ enum ConfigAction {
         /// Name of the variable that holds the endpoint's API key, if it needs one.
         #[arg(long, conflicts_with_all = ["path", "allow"])]
         key_env: Option<String>,
+        /// Use Modelpnt's endpoint token in the OS credential store (private profiles only).
+        #[arg(long,conflicts_with_all=["key_env","env_file","public","allow","deny","budget_tokens","path"])]
+        modelpnt_key: bool,
         /// Read the API key variable from this local dotenv file instead of the environment.
         #[arg(long, conflicts_with_all = ["path", "allow"])]
         env_file: Option<PathBuf>,
@@ -617,6 +658,8 @@ impl Command {
             | Command::Index { target, .. }
             | Command::RunIndex { target, .. }
             | Command::RunStatus { target, .. }
+            | Command::Group { target, .. }
+            | Command::Analyze { target, .. }
             | Command::Files { target, .. }
             | Command::History { target, .. }
             | Command::EnvNames { target, .. }
@@ -628,7 +671,6 @@ impl Command {
             | Command::Read { target, .. }
             | Command::StandardizeTags { target, .. }
             | Command::Install { target, .. }
-            | Command::View { target }
             | Command::Mcp { target, .. }
             | Command::Folder {
                 action: FolderAction::Private { target } | FolderAction::Public { target },
@@ -657,6 +699,8 @@ impl Command {
 const RENAMED: &[(&str, &str, &str, &str)] = &[
     ("internal-start-index", "index", "start", "start-index"),
     ("internal-run-status", "run", "show", "run-status"),
+    ("internal-group", "file", "group", ""),
+    ("internal-analyze", "file", "analyze", ""),
     ("internal-files", "file", "list", "files"),
     ("internal-read", "file", "read", "read"),
     ("internal-summarize", "file", "summarize", "summarize"),
@@ -781,7 +825,7 @@ fn is_command(word: &std::ffi::OsStr) -> bool {
 /// Accept `filepnt DIR` as the viewer (convention 3.2) and explain the old
 /// `filepnt DIR COMMAND` order instead of misreading it.
 fn normalized_arguments() -> Vec<std::ffi::OsString> {
-    let mut arguments: Vec<std::ffi::OsString> = env::args_os().collect();
+    let arguments: Vec<std::ffi::OsString> = env::args_os().collect();
     let mut index = 1;
     while let Some(word) = arguments.get(index) {
         let text = word.to_string_lossy();
@@ -860,8 +904,7 @@ fn normalized_arguments() -> Vec<std::ffi::OsString> {
             "private"
         };
         format!("use: filepnt folder {action} {directory}")
-    } else if rest.is_empty() {
-        arguments.insert(index, "view".into());
+    } else if Path::new(&first).is_dir() {
         return arguments;
     } else {
         format!("unrecognized command {directory}; run filepnt --help")
@@ -1522,7 +1565,7 @@ fn run() -> Result<()> {
     let (matches, derived, had_cursor) = parse()?;
     let args = Args::from_arg_matches(&derived).unwrap_or_else(|error| error.exit());
     // The server changes nothing of the person's when it starts.
-    if matches!(args.command, Command::Mcp { .. }) {
+    if matches!(args.command, Some(Command::Mcp { .. })) {
         folders::read_only();
     }
     let path = command_path(&matches);
@@ -1544,7 +1587,7 @@ fn run() -> Result<()> {
         ]
         .contains(&path.as_str()))
         && command_line_actor() == "cli:terminal"
-        && !matches!(args.command, Command::Mcp { .. })
+        && !matches!(args.command, Some(Command::Mcp { .. }))
     {
         folders::allow_migration();
     }
@@ -1560,7 +1603,40 @@ fn run() -> Result<()> {
         );
     }
     let message = args.message;
-    let command = args.command;
+    let Some(command) = args.command else {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            if args.directory.is_none() && args.root.is_none() {
+                cli()
+                    .error(
+                        ErrorKind::MissingSubcommand,
+                        "the TUI requires an interactive terminal",
+                    )
+                    .exit();
+            }
+            bail!("the TUI requires an interactive terminal");
+        }
+        let db = match args.db {
+            Some(path) => path,
+            None => folders::data_dir()?.join("inventory.sqlite3"),
+        };
+        let mut inv = match args.directory.or(args.root) {
+            Some(path) => inventory::Inventory::open(&db, &path)?,
+            None => inventory::Inventory::viewer_all(&db)?,
+        };
+        if let Some(path) = args.adapters {
+            policy::check_config_path(&path)?;
+            inv.adapters = content::load_adapters(&path)?;
+        }
+        return tui::run(&inv, args.monitor);
+    };
+    if args.directory.is_some() || args.monitor {
+        cli()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "viewer arguments cannot be combined with a command",
+            )
+            .exit();
+    }
     // One install command, the same in every datapnt tool (A21).
     if let Command::Install {
         client,
@@ -1639,6 +1715,7 @@ fn run() -> Result<()> {
                 endpoint,
                 model,
                 key_env,
+                modelpnt_key,
                 env_file,
                 private,
                 public,
@@ -1663,6 +1740,7 @@ fn run() -> Result<()> {
                             endpoint: endpoint.as_deref(),
                             model_id: model.as_deref(),
                             key_env: key_env.as_deref(),
+                            modelpnt_key: *modelpnt_key,
                             env_file: env_file.as_deref(),
                             private: (*private || *public).then_some(*private),
                         },
@@ -1684,11 +1762,6 @@ fn run() -> Result<()> {
         return serve_unpinned(args.db, args.adapters, *powers);
     }
     let (root, file_target) = command_scope(args.root, &command)?;
-    if matches!(command, Command::View { .. })
-        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-    {
-        bail!("view requires an interactive terminal");
-    }
     let db = match args.db {
         Some(path) => path,
         None => folders::data_dir()?.join("inventory.sqlite3"),
@@ -1738,6 +1811,24 @@ fn run() -> Result<()> {
             fields,
             ..
         } => inventory.files(after, limit, fields.as_deref())?,
+        Command::Group { follow: true, .. } => groups::checkpoint::follow(&inventory)?,
+        Command::Group { timing, .. } => groups::group(&inventory, &actor, timing)?,
+        Command::Analyze {
+            after,
+            limit,
+            workers,
+            queue,
+            retry,
+            ..
+        } => media::analyze(
+            &inventory,
+            after,
+            limit,
+            workers,
+            queue.as_deref(),
+            retry.as_deref(),
+            &actor,
+        )?,
         Command::Status { .. } => inventory.status_for(actor == "cli:terminal")?,
         Command::Search { filters, .. } => inventory.search(&filters)?,
         Command::Prune {
@@ -1868,7 +1959,6 @@ fn run() -> Result<()> {
             }
         },
         Command::RunJob { job_id } => inventory.run_job(&job_id)?,
-        Command::View { .. } => return tui::run(&inventory),
         Command::Mcp { powers, .. } => {
             // A power this folder withholds never stops the server: it is
             // withheld, and the instructions and every refused call say why
@@ -2056,7 +2146,7 @@ mod tests {
         let mut paths = vec![Vec::new()];
         command_paths(&root, Vec::new(), &mut paths);
         // Person-only commands are walked too, not just the operation table.
-        for person_only in ["config edit", "folder public", "install", "view", "mcp"] {
+        for person_only in ["config edit", "folder public", "install", "mcp"] {
             assert!(
                 paths.iter().any(|path| path.join(" ") == person_only),
                 "{person_only} not walked"

@@ -12,7 +12,8 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 
 /// Arguments that page or tune a call without changing which rows it lists.
-const NOT_QUERY: [&str; 12] = [
+const NOT_QUERY: [&str; 13] = [
+    "workers",
     "cursor",
     "offset",
     "after",

@@ -10,6 +10,8 @@ pub(crate) const OPERATIONS: &[(&str, &str)] = &[
     ("index", "index"),
     ("start_index", "index start"),
     ("show_run", "run show"),
+    ("group_file", "file group"),
+    ("analyze_file", "file analyze"),
     ("list_files", "file list"),
     ("search", "search"),
     ("list_events", "event list"),
@@ -46,7 +48,6 @@ pub(crate) const PERSON_ONLY: &[(&str, &str)] = &[
     ("config remove", "machine setup is withheld from MCP"),
     ("config check", "machine setup is withheld from MCP"),
     ("config edit", "machine setup is withheld from MCP"),
-    ("view", "the viewer is withheld from MCP"),
     (
         "annotation settle",
         "which file a waiting record of the person's fields belongs to is the person's to say, at a terminal",

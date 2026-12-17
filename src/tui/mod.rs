@@ -4,18 +4,29 @@
 //!
 //! It re-reads the database when another process changes it, which SQLite
 //! reports through `PRAGMA data_version`, and on `Ctrl-l`. While idle it
-//! checks that counter at most once a second, with no network and no file
-//! read, and redraws only when the counter changed or an event arrived
+//! checks that counter at most once a second. While catching up, the Media
+//! tab can also read a bounded batch of cached observations and redraw
 //! (convention 11.5).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod activity;
+#[cfg(not(target_arch = "wasm32"))]
+mod catalog;
+#[cfg(not(target_arch = "wasm32"))]
+mod dashboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod index;
 pub mod theme;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -26,7 +37,11 @@ use serde_json::Value;
 use crate::inventory::Inventory;
 use theme::Theme;
 
+#[cfg(target_arch = "wasm32")]
 const VIEWS: [&str; 3] = ["Activity", "Index", "Plans"];
+#[cfg(not(target_arch = "wasm32"))]
+const VIEWS: [&str; 4] = ["Activity", "Index", "Plans", "Monitor"];
+const MONITOR: usize = 3;
 /// Rows read per view.
 const ROWS: u32 = 100;
 
@@ -35,14 +50,16 @@ const ROWS: u32 = 100;
 enum Action {
     Down(usize),
     Up(usize),
-    /// `gg`, or `Ngg` for row N.
-    Top(Option<usize>),
+    Top,
+    Prompt,
+    GoTo(usize),
     Bottom,
     HalfDown,
     HalfUp,
     /// `gt` next view, `Ngt` view N.
     View(Option<usize>),
     PreviousView,
+    Page(bool),
     Find,
     Next,
     Previous,
@@ -80,7 +97,7 @@ impl Keys {
         let times = count.unwrap_or(1);
         if std::mem::take(&mut self.g) {
             return match key.code {
-                KeyCode::Char('g') => Some(Action::Top(count)),
+                KeyCode::Char('g') if count.is_none() => Some(Action::Top),
                 KeyCode::Char('t') => Some(Action::View(count)),
                 KeyCode::Char('T') => Some(Action::PreviousView),
                 _ => None,
@@ -93,7 +110,8 @@ impl Keys {
             (KeyCode::Char('l'), true) => Action::Refresh,
             (KeyCode::Char('j') | KeyCode::Down, false) => Action::Down(times),
             (KeyCode::Char('k') | KeyCode::Up, false) => Action::Up(times),
-            (KeyCode::Char('G'), false) => Action::Bottom,
+            (KeyCode::Char('G'), false) => count.map_or(Action::Bottom, Action::GoTo),
+            (KeyCode::Char(':'), false) => Action::Prompt,
             (KeyCode::Char('g'), false) => {
                 self.g = true;
                 self.count = count;
@@ -104,6 +122,8 @@ impl Keys {
             (KeyCode::Char('N'), false) => Action::Previous,
             (KeyCode::Char('?'), false) => Action::Help,
             (KeyCode::Tab | KeyCode::BackTab, _) => Action::Focus,
+            (KeyCode::Char(']') | KeyCode::PageDown, false) => Action::Page(true),
+            (KeyCode::Char('[') | KeyCode::PageUp, false) => Action::Page(false),
             (KeyCode::Char('q'), false) => Action::Quit,
             _ => return None,
         })
@@ -114,10 +134,19 @@ impl Keys {
 enum Mode {
     Normal,
     Find(String),
+    GoTo(String),
     Help,
 }
 
 struct App {
+    #[cfg(not(target_arch = "wasm32"))]
+    dashboard: dashboard::Dashboard,
+    #[cfg(not(target_arch = "wasm32"))]
+    queues: catalog::Queues,
+    #[cfg(not(target_arch = "wasm32"))]
+    index: index::Index,
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: activity::Activity,
     view: usize,
     rows: Vec<Value>,
     table: TableState,
@@ -135,6 +164,14 @@ struct App {
 impl App {
     fn new(root: String, note: Option<String>) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            dashboard: dashboard::Dashboard::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            index: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            activity: Default::default(),
             view: 0,
             rows: Vec::new(),
             table: TableState::default().with_selected(Some(0)),
@@ -149,11 +186,28 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn read(&mut self, inventory: &Inventory) -> Result<()> {
         let rows = match self.view {
-            1 => inventory.files(0, ROWS, None)?["items"].take(),
+            MONITOR => {
+                if catalog::all(inventory) {
+                    self.read_queues(inventory, None)?;
+                } else {
+                    self.dashboard.read(inventory)?;
+                    self.dashboard.read_jobs(inventory)?;
+                }
+                Value::Null
+            }
+            1 => return self.read_index(inventory),
+            2 if catalog::all(inventory) => catalog::plans(inventory)?,
             2 => inventory.plans(0, ROWS)?["items"].take(),
-            _ => inventory.history(0, ROWS)?["items"].take(),
+            _ => {
+                let tx = inventory.db.unchecked_transaction()?;
+                self.activity.refresh(inventory)?;
+                self.jump(inventory, self.activity.nav.position, true)?;
+                tx.commit()?;
+                return Ok(());
+            }
         };
         self.rows = match rows {
             Value::Array(rows) => rows,
@@ -200,10 +254,51 @@ impl App {
         self.note = Some(format!("no row matches {}", self.query));
     }
 
+    fn go_to_key(&mut self, key: KeyCode, inventory: &Inventory) -> Result<()> {
+        let Mode::GoTo(text) = &mut self.mode else {
+            return Ok(());
+        };
+        match key {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(d @ '0'..='9') if text.len() < 20 => text.push(d),
+            KeyCode::Enter => {
+                let row = text.parse::<usize>().ok().filter(|n| *n > 0);
+                self.mode = Mode::Normal;
+                if let Some(n) = row {
+                    self.act(Action::GoTo(n), inventory)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Apply an action; true when the viewer should close.
     fn act(&mut self, action: Action, inventory: &Inventory) -> Result<bool> {
         let half = (self.height / 2).max(1);
-        if self.detail_focus {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.view == MONITOR
+            && catalog::all(inventory)
+            && let Action::Page(forward) = action
+        {
+            self.read_queues(inventory, Some(forward))?;
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.view == MONITOR && self.dashboard.navigate(action, half) {
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.view <= 1
+            && (!self.detail_focus || !matches!(action, Action::Down(_) | Action::Up(_)))
+            && self.index_action(action, inventory)?
+        {
+            return Ok(false);
+        }
+        if self.detail_focus && self.view != MONITOR {
             let lines = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
             match action {
                 Action::Down(n) => {
@@ -214,7 +309,7 @@ impl App {
                     self.detail_scroll = self.detail_scroll.saturating_sub(lines(n));
                     return Ok(false);
                 }
-                Action::Top(_) => {
+                Action::Top => {
                     self.detail_scroll = 0;
                     return Ok(false);
                 }
@@ -224,11 +319,31 @@ impl App {
         match action {
             Action::Down(n) => self.select(self.selected().saturating_add(n)),
             Action::Up(n) => self.select(self.selected().saturating_sub(n)),
-            Action::Top(row) => self.select(row.map_or(0, |row| row.saturating_sub(1))),
+            Action::Top => self.select(0),
+            Action::Prompt => self.mode = Mode::GoTo(String::new()),
+            Action::GoTo(n) => {
+                self.detail_focus = false;
+                self.select(n.saturating_sub(1));
+            }
             Action::Bottom => self.select(usize::MAX),
             Action::HalfDown => self.select(self.selected().saturating_add(half)),
             Action::HalfUp => self.select(self.selected().saturating_sub(half)),
+            Action::Page(forward) => {
+                #[cfg(target_arch = "wasm32")]
+                if self.view <= 1 {
+                    let step = ROWS as usize;
+                    self.select(if forward {
+                        self.selected().saturating_add(step)
+                    } else {
+                        self.selected().saturating_sub(step)
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = forward;
+            }
             Action::View(target) => {
+                self.detail_focus = false;
+                self.detail_scroll = 0;
                 self.view = match target {
                     Some(n) if (1..=VIEWS.len()).contains(&n) => n - 1,
                     Some(_) => self.view,
@@ -238,6 +353,8 @@ impl App {
                 self.read(inventory)?;
             }
             Action::PreviousView => {
+                self.detail_focus = false;
+                self.detail_scroll = 0;
                 self.view = (self.view + VIEWS.len() - 1) % VIEWS.len();
                 self.table.select(Some(0));
                 self.read(inventory)?;
@@ -273,7 +390,7 @@ fn columns(view: usize) -> &'static [&'static str] {
     match view {
         1 => &["file", "path", "kind", "annotation", "bytes"],
         2 => &["plan", "status", "scheme", "ready"],
-        _ => &["time", "actor", "kind", "path"],
+        _ => &["time (UTC)", "actor", "kind", "path"],
     }
 }
 
@@ -308,13 +425,29 @@ fn cells(view: usize, row: &Value) -> Vec<String> {
         2 => vec![
             text(&row["plan_id"]),
             text(&row["status"]),
-            text(&row["scheme"]["preset"]),
+            if let Some(folder) = row["folder"].as_str() {
+                format!("{} · {folder}", text(&row["scheme"]["preset"]))
+            } else {
+                text(&row["scheme"]["preset"])
+            },
             text(&row["ready"]),
         ],
         _ => vec![
             crate::text::time(row["time"].as_str().unwrap_or_default()).unwrap_or_default(),
             text(&row["actor"]),
-            text(&row["kind"]),
+            if row["kind"] == "media_analysis" || row["kind"] == "media_retry" {
+                format!(
+                    "{} · {}",
+                    if row["kind"] == "media_retry" {
+                        "retry"
+                    } else {
+                        "media"
+                    },
+                    text(&row["after"]["status"])
+                )
+            } else {
+                text(&row["kind"])
+            },
             marked(text(&row["path"])),
         ],
     };
@@ -324,7 +457,26 @@ fn cells(view: usize, row: &Value) -> Vec<String> {
 fn detail(view: usize, row: &Value) -> String {
     match view {
         1 => annotation_detail(row),
-        2 => format!("plan {} · scheme {}", text(&row["plan_id"]), row["scheme"]),
+        2 => format!(
+            "plan {} · scheme {} {}",
+            text(&row["plan_id"]),
+            row["scheme"],
+            text(&row["folder"])
+        ),
+        _ if row["kind"] == "media_analysis" || row["kind"] == "media_retry" => format!(
+            "File {} · {}{} · {}",
+            text(&row["after"]["file_id"]),
+            text(&row["after"]["status"]),
+            row["after"]["reason"]
+                .as_str()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default(),
+            text(&row["path"])
+        ),
+        _ if row["kind"] == "media (inferred)" => format!(
+            "File {} · inferred from queue order · shared checkpoint time · outcome unknown",
+            text(&row["after"]["file_id"])
+        ),
         _ => format!("run {} · {}", text(&row["run_id"]), row["after"]),
     }
 }
@@ -339,6 +491,22 @@ fn annotation_detail(row: &Value) -> String {
         text(&row["metadata"]["bytes"]),
         text(&row["path"]),
     )];
+    if let Some(media) = row.get("media") {
+        if let Some(date) = media["capture"]["calendar_date"].as_str() {
+            lines.push(format!("Captured {date}"));
+        }
+        if let Some(fields) = media["properties"].as_object() {
+            for (name, f) in fields {
+                lines.push(
+                    format!("{}  {}  {}", name, text(&f["value"]), text(&f["unit"]))
+                        .replace(char::is_control, " "),
+                );
+            }
+        }
+        if !media["candidate_groups"].is_null() {
+            lines.push(format!("Candidate groups  {}", media["candidate_groups"]));
+        }
+    }
     if status == "stale" {
         lines.push("stale: the file changed since this annotation was written".into());
     }
@@ -370,14 +538,28 @@ fn annotation_detail(row: &Value) -> String {
 
 const HELP: &[(&str, &str)] = &[
     ("j k ↓ ↑", "move down or up; a count first moves that many"),
-    ("gg G", "first or last row; Ngg goes to row N"),
+    ("gg G", "first or last row"),
+    (":N Enter / NG", "go to row N, Esc cancels"),
     ("Ctrl-d Ctrl-u", "half a page down or up"),
-    ("gt gT", "next or previous view; Ngt opens view N"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("gt gT", "switch views, 4gt opens Monitor"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (
+        "[ ]",
+        "move 100 rows in Activity or Index or switch media queues",
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("/ in Index", "path, kind:image, kind:video or id:42"),
+    #[cfg(target_arch = "wasm32")]
+    ("gt gT", "switch views"),
+    #[cfg(target_arch = "wasm32")]
+    ("[ ]", "move 100 rows in Activity or Index"),
     ("/ n N", "find, then the next or previous match"),
     (
         "Tab Shift-Tab",
         "focus the list or the detail pane; j k then scroll it",
     ),
+    #[cfg(not(target_arch = "wasm32"))]
     (
         "P / U",
         "pause / resume MCP model tasks across this profile",
@@ -409,89 +591,133 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
             Span::styled(label, Style::new().fg(theme.subtext))
         });
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.view == MONITOR && header.width < 50 {
+        spans = vec![Span::styled(" 4 Monitor ", theme.badge(theme.blue))];
+    }
     spans.push(Span::styled(
+        #[cfg(target_arch = "wasm32")]
         format!("  {}", app.root),
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.view == MONITOR {
+            if app.queues.title.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", app.queues.title)
+            }
+        } else {
+            format!("  {}", app.root)
+        },
         Style::new().fg(theme.overlay),
     ));
     frame.render_widget(Line::from(spans), header);
 
-    let rows: Vec<Row> = app
-        .rows
-        .iter()
-        .map(|row| Row::new(cells(app.view, row).into_iter().map(Cell::from)))
-        .collect();
-    let widths: Vec<Constraint> = match app.view {
-        1 => vec![
-            Constraint::Length(6),
-            Constraint::Fill(1),
-            Constraint::Length(10),
-            Constraint::Length(11),
-            Constraint::Length(10),
-        ],
-        2 => vec![
-            Constraint::Length(6),
-            Constraint::Length(12),
-            Constraint::Fill(1),
-            Constraint::Length(6),
-        ],
-        _ => vec![
-            Constraint::Length(19),
-            // As wide as the longest actor shown, so `cli:terminal` and an
-            // agent's `mcp:` name read whole, within reason.
-            Constraint::Length(actor_width(&app.rows)),
-            Constraint::Length(18),
-            Constraint::Fill(1),
-        ],
-    };
-    let empty = app.rows.is_empty();
-    let table = Table::new(rows, widths)
-        .header(
-            Row::new(columns(app.view).iter().copied())
-                .style(Style::new().fg(theme.subtext).add_modifier(Modifier::BOLD)),
-        )
-        .style(Style::new().fg(theme.text))
-        .row_highlight_style(theme.cursor_style(true))
-        .block(
-            Block::new()
-                .borders(Borders::ALL)
-                .border_style(Style::new().fg(if app.detail_focus {
-                    theme.overlay
-                } else {
-                    theme.mauve
-                }))
-                .title(format!(" {} ", VIEWS[app.view])),
-        );
-    frame.render_stateful_widget(table, body, &mut app.table);
-    if empty {
-        let inner = body.inner(ratatui::layout::Margin::new(2, 2));
-        frame.render_widget(
-            Paragraph::new("nothing yet; run filepnt index on this folder")
-                .style(Style::new().fg(theme.overlay)),
-            inner,
-        );
-    }
+    if app.view == MONITOR {
+        #[cfg(not(target_arch = "wasm32"))]
+        let area = Rect::new(body.x, body.y, body.width, footer.y.saturating_sub(body.y));
+        #[cfg(not(target_arch = "wasm32"))]
+        app.dashboard.draw(frame, area, theme);
+    } else {
+        let rows: Vec<Row> = app
+            .rows
+            .iter()
+            .map(|row| Row::new(cells(app.view, row).into_iter().map(Cell::from)))
+            .collect();
+        let widths: Vec<Constraint> = match app.view {
+            1 => vec![
+                Constraint::Length(6),
+                Constraint::Fill(1),
+                Constraint::Length(10),
+                Constraint::Length(11),
+                Constraint::Length(10),
+            ],
+            2 => vec![
+                Constraint::Length(6),
+                Constraint::Length(12),
+                Constraint::Fill(1),
+                Constraint::Length(6),
+            ],
+            _ => vec![
+                Constraint::Length(19),
+                // As wide as the longest actor shown, so `cli:terminal` and an
+                // agent's `mcp:` name read whole, within reason.
+                Constraint::Length(actor_width(&app.rows)),
+                Constraint::Length(18),
+                Constraint::Fill(1),
+            ],
+        };
+        let empty = app.rows.is_empty();
+        let table = Table::new(rows, widths)
+            .header(
+                Row::new(columns(app.view).iter().copied())
+                    .style(Style::new().fg(theme.subtext).add_modifier(Modifier::BOLD)),
+            )
+            .style(Style::new().fg(theme.text))
+            .row_highlight_style(theme.cursor_style(true))
+            .block(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::new().fg(if app.detail_focus {
+                        theme.overlay
+                    } else {
+                        theme.mauve
+                    }))
+                    .title(if app.view <= 1 && !app.rows.is_empty() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            app.navigation().label(VIEWS[app.view])
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            format!(
+                                " {} · {} of {} ",
+                                VIEWS[app.view],
+                                app.selected() + 1,
+                                app.rows.len()
+                            )
+                        }
+                    } else {
+                        format!(" {} ", VIEWS[app.view])
+                    }),
+            );
+        frame.render_stateful_widget(table, body, &mut app.table);
+        if empty {
+            let inner = body.inner(ratatui::layout::Margin::new(2, 2));
+            frame.render_widget(
+                Paragraph::new("nothing yet; run filepnt index on this folder")
+                    .style(Style::new().fg(theme.overlay)),
+                inner,
+            );
+        }
 
-    if let Some(row) = app.rows.get(app.selected()) {
-        frame.render_widget(
-            Paragraph::new(detail(app.view, row))
-                .style(Style::new().fg(theme.subtext))
-                .wrap(Wrap { trim: false })
-                .scroll((app.detail_scroll, 0))
-                .block(
-                    Block::new()
-                        .borders(Borders::ALL)
-                        .border_style(Style::new().fg(if app.detail_focus {
-                            theme.mauve
-                        } else {
-                            theme.overlay
-                        }))
-                        .title(" detail "),
-                ),
-            info,
-        );
+        if let Some(row) = app.rows.get(app.selected()) {
+            frame.render_widget(
+                Paragraph::new(detail(app.view, row))
+                    .style(Style::new().fg(theme.subtext))
+                    .wrap(Wrap { trim: false })
+                    .scroll((app.detail_scroll, 0))
+                    .block(
+                        Block::new()
+                            .borders(Borders::ALL)
+                            .border_style(Style::new().fg(if app.detail_focus {
+                                theme.mauve
+                            } else {
+                                theme.overlay
+                            }))
+                            .title(" detail "),
+                    ),
+                info,
+            );
+        }
     }
-
     let footer_line = match &app.mode {
+        Mode::GoTo(text) => Line::from(vec![
+            Span::styled(format!(":{text}"), Style::new().fg(theme.mauve)),
+            Span::styled(
+                "  ▏ Go to row · Enter to jump · Esc to cancel",
+                Style::new().fg(theme.overlay),
+            ),
+        ]),
         Mode::Find(text) => Line::from(vec![
             Span::styled("/", Style::new().fg(theme.mauve)),
             Span::raw(text.clone()),
@@ -499,7 +725,18 @@ fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
         _ => match &app.note {
             Some(note) => Line::from(Span::styled(note.clone(), Style::new().fg(theme.peach))),
             None => Line::from(Span::styled(
-                "j/k move · gt view · / find · ? help · q quit",
+                #[cfg(target_arch = "wasm32")]
+                "j/k move · gg/G ends · :N go to · / find · n/N matches · gt view · ? help · q quit",
+                #[cfg(not(target_arch = "wasm32"))]
+                if app.view == MONITOR && app.queues.current.is_some() {
+                    "[ ] queues · j/k scroll · gt view · ? help · q quit"
+                } else if app.view == MONITOR {
+                    "j/k scroll · gt view · Ctrl-l refresh · ? help · q quit"
+                } else if app.view <= 1 {
+                    "j/k move · gg/G ends · :N go to · / find · n/N matches · gt view · ? help · q quit"
+                } else {
+                    "j/k move · gt view · 4gt monitor · / find · ? help · q quit"
+                },
                 Style::new().fg(theme.overlay),
             )),
         },
@@ -543,32 +780,63 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 /// How long the viewer waits for input before it checks the store's change
 /// counter: at most once a second (convention 11.5).
+#[cfg(not(target_arch = "wasm32"))]
 const IDLE_CHECK: Duration = Duration::from_millis(1000);
 
 /// With no input for IDLE_CHECK, look at the store's change counter: read
-/// again and redraw only when another writer changed it (convention 11.5).
+/// again on changes or advance a pending preview batch (convention 11.5).
+#[cfg(not(target_arch = "wasm32"))]
 fn idle(app: &mut App, inventory: &Inventory, version: &mut i64) -> Result<bool> {
     let current = inventory.data_version()?;
     if current == *version {
-        return Ok(false);
+        let changed = app.view == MONITOR && app.dashboard.poll_jobs(inventory);
+        let advanced = app.view == MONITOR
+            && app.dashboard.pending()
+            && app
+                .dashboard
+                .advance(app.queues.current.as_ref().unwrap_or(inventory));
+        return Ok(changed || advanced);
     }
     *version = current;
     app.read(inventory)?;
     Ok(true)
 }
 
-pub fn run(inventory: &Inventory) -> Result<()> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run(inventory: &Inventory, monitor: bool) -> Result<()> {
     let (theme, problem) = theme::load();
-    let mut app = App::new(inventory.root().display().to_string(), problem);
-    app.read(inventory)?;
+    let mut app = App::new(
+        if catalog::all(inventory) {
+            "All folders".into()
+        } else {
+            catalog::label(inventory.root())
+        },
+        problem,
+    );
+    if monitor {
+        app.view = MONITOR;
+    }
     let mut version = inventory.data_version()?;
+    app.read(inventory)?;
     if crate::supervision::paused()? {
         app.note = Some("MCP model work paused across this profile · U resumes new runs".into());
     }
     let mut terminal = ratatui::init();
+    let mut mouse = false;
     let outcome = (|| -> Result<()> {
         let mut redraw = true;
         loop {
+            if mouse != (app.view <= 1) {
+                if mouse {
+                    let _ =
+                        ratatui::crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+                    mouse = false;
+                } else {
+                    mouse =
+                        ratatui::crossterm::execute!(std::io::stdout(), event::EnableMouseCapture)
+                            .is_ok();
+                }
+            }
             if redraw {
                 terminal.draw(|frame| draw(frame, &mut app, &theme))?;
             }
@@ -578,19 +846,38 @@ pub fn run(inventory: &Inventory) -> Result<()> {
             }
             // Any event, a resize included, redraws.
             redraw = true;
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Mouse(m) if app.view <= 1 && app.mode == Mode::Normal => {
+                    match m.kind {
+                        event::MouseEventKind::ScrollUp => {
+                            app.act(Action::Up(3), inventory)?;
+                        }
+                        event::MouseEventKind::ScrollDown => {
+                            app.act(Action::Down(3), inventory)?;
+                        }
+                        _ => redraw = false,
+                    }
+                    continue;
+                }
+                _ => continue,
             };
-            if key.kind != KeyEventKind::Press {
+            if key.kind == KeyEventKind::Release {
                 continue;
             }
             match &mut app.mode {
                 Mode::Help => app.mode = Mode::Normal,
+                Mode::GoTo(_) => app.go_to_key(key.code, inventory)?,
                 Mode::Find(text) => match key.code {
                     KeyCode::Enter => {
                         app.query = std::mem::take(text);
                         app.mode = Mode::Normal;
-                        app.find(true);
+                        if app.view <= 1 {
+                            let q = std::mem::take(&mut app.query);
+                            app.find_index(inventory, true, Some(q))?;
+                        } else {
+                            app.find(true);
+                        }
                     }
                     KeyCode::Esc => app.mode = Mode::Normal,
                     KeyCode::Backspace => {
@@ -619,9 +906,15 @@ pub fn run(inventory: &Inventory) -> Result<()> {
             }
         }
     })();
+    if mouse {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+    }
     ratatui::restore();
     outcome
 }
+
+#[cfg(target_arch = "wasm32")]
+include!("../../terminal/view.rs");
 
 #[cfg(test)]
 mod tests {
@@ -644,8 +937,10 @@ mod tests {
     fn shared_keys_take_counts_and_the_g_prefix() {
         assert_eq!(keys("5j"), [Action::Down(5)]);
         assert_eq!(keys("k"), [Action::Up(1)]);
-        assert_eq!(keys("gg"), [Action::Top(None)]);
-        assert_eq!(keys("12gg"), [Action::Top(Some(12))]);
+        assert_eq!(keys("gg"), [Action::Top]);
+        assert!(keys("12gg").is_empty());
+        assert_eq!(keys("500G"), [Action::GoTo(500)]);
+        assert_eq!(keys(":"), [Action::Prompt]);
         assert_eq!(keys("G"), [Action::Bottom]);
         assert_eq!(keys("gt"), [Action::View(None)]);
         assert_eq!(keys("3gt"), [Action::View(Some(3))]);
@@ -1082,7 +1377,9 @@ mod tests {
 
     #[test]
     fn tab_moves_focus_and_j_k_scroll_the_focused_pane() {
-        let (dir, inventory) = sample_inventory();
+        let (dir, mut inventory) = sample_inventory();
+        std::fs::write(dir.join("root").join("third.txt"), "test").unwrap();
+        inventory.scan_with_scope("cli:terminal", false).unwrap();
         let mut app = App::new("sample".into(), None);
         app.read(&inventory).unwrap();
         assert!(app.rows.len() > 2);
@@ -1103,6 +1400,384 @@ mod tests {
     }
 
     #[test]
+    fn media_dashboard_follows_commits_without_changing_the_queue() {
+        let (dir, inv) = sample_inventory();
+        let writer = Inventory::open(&dir.join("inventory.sqlite3"), &dir.join("root")).unwrap();
+        let before = inv.db.total_changes();
+        let mut version = inv.data_version().unwrap();
+        let mut app = App::new("private-root".into(), None);
+        for action in keys("4gt") {
+            app.act(action, &inv).unwrap();
+        }
+        assert!(screen(&mut app).contains("No running jobs"));
+        let write = |state: &str, done: u64| {
+            let queue = json!({"state":state,"total":2000,"processed":done,"elapsed_ms":90061000,
+                "remaining_seconds":3601.0,"files_per_second":2.123,"counts":{"recorded":done-2,"failed":2},
+                "private":"hidden-test"});
+            writer
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO media_queue VALUES(?1,?2)",
+                    rusqlite::params![writer.root_key, queue.to_string()],
+                )
+                .unwrap();
+        };
+        write("running", 500);
+        let group = json!({"current":100,"duplicate_copies":3,"hard_link_paths":2,"candidate_bytes":4567,"groups":{"similar_photo":4},"private":"hidden-test"});
+        writer
+            .db
+            .execute(
+                "INSERT INTO events(root,actor,kind,after) VALUES(?1,'test','media_grouped',?2)",
+                rusqlite::params![writer.root_key, group.to_string()],
+            )
+            .unwrap();
+        assert!(idle(&mut app, &inv, &mut version).unwrap());
+        let text = screen_sized(&mut app, 88, 24);
+        for part in [
+            "RUNNING",
+            "500 / 2,000",
+            "25.00%",
+            "2.12 files/s",
+            "25:01:01",
+            "01:00:01",
+            "Recorded  498",
+            "Failed  2",
+            "Files checked  100",
+            "Exact copies  3",
+            "Candidate bytes  4,567",
+            "Similar photo groups  4",
+        ] {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
+        assert!(!text.contains("private-root") && !text.contains("hidden-test"));
+        assert!(!idle(&mut app, &inv, &mut version).unwrap());
+        write("paused", 750);
+        assert!(idle(&mut app, &inv, &mut version).unwrap());
+        let text = screen(&mut app);
+        assert!(
+            text.contains("PAUSED") && text.contains("37.50%") && text.contains("Exact copies  3")
+        );
+        assert!(!text.contains("01:00:01"));
+        assert!(screen_sized(&mut app, 34, 10).contains("PAUSED"));
+        app.act(Action::Bottom, &inv).unwrap();
+        assert!(screen_sized(&mut app, 34, 10).contains("Inferred bursts"));
+        app.act(Action::View(None), &inv).unwrap();
+        assert_eq!(app.view, 0);
+        assert_eq!(inv.db.total_changes(), before);
+        drop((inv, writer));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn media_reopens_at_saved_coverage_without_an_observation_store() {
+        let (dir, inv) = sample_inventory();
+        let q = json!({"state":"running","scan":900,"tools":"fixture","processed":1000,"total":3000,"elapsed_ms":5000,"cursor":1010});
+        inv.db
+            .execute(
+                "INSERT INTO media_queue VALUES(?1,?2)",
+                rusqlite::params![inv.root_key, q.to_string()],
+            )
+            .unwrap();
+        let saved = json!({"current":800,"duplicate_copies":43,"groups":{"session":11}});
+        inv.db.execute("INSERT INTO media_preview(root,scan,tools,processed,elapsed_ms,through_id,summary) VALUES(?1,900,'fixture',800,4000,820,?2)",rusqlite::params![inv.root_key,saved.to_string()]).unwrap();
+        for _ in 0..2 {
+            let reader =
+                Inventory::open(&dir.join("inventory.sqlite3"), &dir.join("root")).unwrap();
+            let before = reader.db.total_changes();
+            let mut app = App::new("private-root".into(), None);
+            app.act(Action::View(Some(4)), &reader).unwrap();
+            let text = screen(&mut app);
+            for s in [
+                "Saved estimates",
+                "catching up",
+                "Observations  800",
+                "Exact copies  43",
+                "Sessions  11",
+            ] {
+                assert!(text.contains(s), "{text}");
+            }
+            assert!(!app.dashboard.pending());
+            assert_eq!(reader.db.total_changes(), before);
+        }
+        for (field, other) in [
+            ("scan", json!(901)),
+            ("tools", json!("different")),
+            ("processed", json!(10)),
+            ("elapsed_ms", json!(10)),
+            ("cursor", json!(1)),
+        ] {
+            let mut changed = q.clone();
+            changed[field] = other;
+            assert!(
+                crate::groups::checkpoint::load(&inv, &changed)
+                    .unwrap()
+                    .is_none(),
+                "{field}"
+            );
+        }
+        drop(inv);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_scrolls_between_windows() {
+        let (dir, mut inv) = sample_inventory();
+        for i in 0..99 {
+            std::fs::write(dir.join("root").join(format!("{i}.txt")), b"x").unwrap();
+        }
+        inv.scan_with_scope("cli:terminal", false).unwrap();
+        let mut app = App::new("sample".into(), None);
+        app.act(Action::View(Some(2)), &inv).unwrap();
+        assert!(screen(&mut app).contains("1 of 101"));
+        let first = app.rows[0]["file_id"].clone();
+        for action in keys("]") {
+            app.act(action, &inv).unwrap();
+        }
+        assert!(screen(&mut app).contains("101 of 101"));
+        assert_ne!(app.rows[app.selected()]["file_id"], first);
+        for action in keys("[") {
+            app.act(action, &inv).unwrap();
+        }
+        assert_eq!(app.rows[0]["file_id"], first);
+        drop(inv);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_jumps_scrolls_and_finds_across_the_full_root() {
+        let (dir, mut inv) = sample_inventory();
+        for n in 0..240 {
+            std::fs::write(dir.join("root").join(format!("photo-{n:03}.txt")), "test").unwrap();
+        }
+        inv.scan_with_scope("cli:terminal", false).unwrap();
+        let mut a = App::new("fixture".into(), None);
+        let run = |app: &mut App, seq: &str| {
+            for action in keys(seq) {
+                app.act(action, &inv).unwrap();
+            }
+        };
+        run(&mut a, "2gt100Gj");
+        assert_eq!(a.index.position, 100);
+        run(&mut a, "k");
+        assert_eq!(a.index.position, 99);
+        run(&mut a, "G");
+        assert_eq!(a.index.position, 241);
+        assert_eq!(a.rows.len(), 100);
+        let last = a.rows[a.selected()]["path"]
+            .as_str()
+            .unwrap()
+            .to_uppercase();
+        run(&mut a, "gg");
+        assert_eq!(a.index.position, 0);
+        a.find_index(&inv, true, Some(last)).unwrap();
+        assert_eq!(a.index.position, 241);
+        a.find_index(&inv, true, Some(".TXT".into())).unwrap();
+        assert_eq!(a.index.position, 0);
+        run(&mut a, "N");
+        assert_eq!(a.index.position, 241);
+        run(&mut a, "n");
+        assert_eq!(a.index.position, 0);
+        run(&mut a, ":");
+        for ch in "207".chars() {
+            a.go_to_key(KeyCode::Char(ch), &inv).unwrap();
+        }
+        assert!(screen(&mut a).contains(":207"));
+        a.go_to_key(KeyCode::Backspace, &inv).unwrap();
+        a.go_to_key(KeyCode::Char('1'), &inv).unwrap();
+        a.go_to_key(KeyCode::Enter, &inv).unwrap();
+        assert_eq!(a.index.position, 200);
+        run(&mut a, "n");
+        assert_eq!(a.index.position, 201);
+        run(&mut a, ":");
+        a.go_to_key(KeyCode::Char('1'), &inv).unwrap();
+        a.go_to_key(KeyCode::Esc, &inv).unwrap();
+        assert_eq!(a.index.position, 201);
+        assert!(a.mode == Mode::Normal);
+        a.find_index(&inv, true, Some("absent".into())).unwrap();
+        assert!(screen(&mut a).contains("no matches"));
+        run(&mut a, "G");
+        a.read(&inv).unwrap();
+        assert_eq!(a.index.position, 241);
+        drop(inv);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn activity_scrolls_searches_and_preserves_selection_on_append() {
+        let (dir, inv) = sample_inventory();
+        let add = |path: &str| {
+            inv.db
+                .execute(
+                    "INSERT INTO events(root,actor,kind,path) VALUES(?1,'cli:terminal','added',?2)",
+                    rusqlite::params![inv.root_key, path],
+                )
+                .unwrap();
+        };
+        for n in 0..240 {
+            add(&format!("photo-{n:03}.txt"));
+        }
+        let mut a = App::new("fixture".into(), None);
+        a.read(&inv).unwrap();
+        let run = |app: &mut App, seq: &str| {
+            for action in keys(seq) {
+                app.act(action, &inv).unwrap();
+            }
+        };
+        run(&mut a, "100Gj");
+        assert_eq!(a.rows[a.selected()]["path"], "photo-139.txt");
+        run(&mut a, "G");
+        assert_eq!(a.navigation().position, 241);
+        run(&mut a, "gg");
+        assert_eq!(a.navigation().position, 0);
+        a.find_index(&inv, true, Some("PHOTO-001".into())).unwrap();
+        assert_eq!(a.navigation().position, 238);
+        add("photo-001-copy");
+        a.read(&inv).unwrap();
+        assert_eq!(a.navigation().position, 239);
+        assert_eq!(a.rows[a.selected()]["path"], "photo-001.txt");
+        run(&mut a, "n");
+        assert_eq!(a.navigation().position, 0);
+        run(&mut a, "N");
+        assert_eq!(a.navigation().position, 239);
+        run(&mut a, "gg");
+        add("latest");
+        a.read(&inv).unwrap();
+        assert_eq!(a.rows[0]["path"], "latest");
+        drop(inv);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_activity_is_per_file_and_legacy_results_are_not_guessed() {
+        let (dir, mut inv) = sample_inventory();
+        for n in 0..3 {
+            image::RgbImage::new(16, 16)
+                .save(dir.join("root").join(format!("file{n}.png")))
+                .unwrap();
+        }
+        inv.scan_with_scope("cli:terminal", false).unwrap();
+        crate::media::analyze(&inv, 0, 2, 1, Some("step"), None, "cli:terminal").unwrap();
+        let mut app = App::new("fixture".into(), None);
+        app.read(&inv).unwrap();
+        let rows = app.rows.clone();
+        assert_eq!(rows[0]["kind"], "media_analysis");
+        assert_ne!(rows[0]["path"], rows[1]["path"]);
+        assert_eq!(rows[0]["after"]["status"], "recorded");
+        inv.db.execute("INSERT INTO events(root,actor,kind,after) VALUES(?1,'cli:terminal','media_analysis',?2)",rusqlite::params![inv.root_key,json!({"processed":2,"failed":1}).to_string()]).unwrap();
+        app.read(&inv).unwrap();
+        let legacy = app.rows;
+        for n in 0..2 {
+            assert_eq!(legacy[n]["path"], rows[n]["path"]);
+            assert_eq!(legacy[n]["kind"], "media (inferred)");
+            assert!(detail(0, &legacy[n]).contains("outcome unknown"));
+        }
+        drop(inv);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn monitor_follows_concurrent_jobs_without_sqlite_changes() {
+        use crate::progress::{Job, Progress};
+        let (dir, first) = sample_inventory();
+        let other = dir.join("docs");
+        std::fs::create_dir(&other).unwrap();
+        let mut second = Inventory::open(&first.database, &other).unwrap();
+        second.scan_with_scope("cli:terminal", false).unwrap();
+        let all = Inventory::viewer_all(&first.database).unwrap();
+        let mut app = App::new("All folders".into(), None);
+        app.act(Action::View(Some(4)), &all).unwrap();
+        let before = all.db.total_changes();
+        let mut version = all.data_version().unwrap();
+        let mut scan = Progress::start(&first, Job::ScheduledIndex, None);
+        let mut batch = Progress::start(&second, Job::Annotate, Some(4));
+        scan.step(false);
+        batch.step(true);
+        assert!(idle(&mut app, &all, &mut version).unwrap());
+        let rendered = screen_sized(&mut app, 130, 20);
+        for word in [
+            "4 Monitor",
+            "Scheduled index",
+            "Annotation",
+            "25.0%",
+            "1 failed",
+            "docs",
+        ] {
+            assert!(rendered.contains(word), "{word}: {rendered}");
+        }
+        let mut scoped = App::new("fixture".into(), None);
+        scoped.act(Action::View(Some(4)), &first).unwrap();
+        assert!(screen(&mut scoped).contains("Scheduled index"));
+        assert!(!screen(&mut scoped).contains("Annotation"));
+        drop((scan, batch));
+        assert!(idle(&mut app, &all, &mut version).unwrap());
+        assert!(screen(&mut app).contains("No running jobs"));
+        assert_eq!(all.db.total_changes(), before);
+        drop((first, second, all, app, scoped));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn global_view_combines_roots_and_prioritizes_running_media() {
+        let (dir, first) = sample_inventory();
+        let other = dir.join("photos");
+        std::fs::create_dir_all(other.join(".filepnt-private")).unwrap();
+        std::fs::write(other.join("a.txt"), "second").unwrap();
+        let mut second = Inventory::open(&first.database, &other).unwrap();
+        second.scan_with_scope("cli:terminal", false).unwrap();
+        for (source, state, scan) in [(&first, "paused", 22), (&second, "running", 11)] {
+            let q = json!({"state":state,"scan":scan,"processed":0,"cursor":0,"total":99});
+            source
+                .db
+                .execute(
+                    "INSERT INTO media_queue VALUES(?1,?2)",
+                    rusqlite::params![source.root_key, q.to_string()],
+                )
+                .unwrap();
+            source
+                .db
+                .execute(
+                    "INSERT INTO plans(root,scan,scheme) VALUES(?1,?2,'{}')",
+                    rusqlite::params![source.root_key, scan],
+                )
+                .unwrap();
+        }
+        let all = Inventory::viewer_all(&first.database).unwrap();
+        let before = all.db.total_changes();
+        let mut app = App::new("All folders".into(), None);
+        app.read(&all).unwrap();
+        assert_eq!(app.rows.len(), 3);
+        assert!(app.rows[0]["path"].as_str().unwrap().contains("photos"));
+        app.act(Action::View(Some(2)), &all).unwrap();
+        assert_eq!(app.index.total, 3);
+        app.find_index(&all, true, Some("photos".into())).unwrap();
+        assert_eq!(app.index.position, 2);
+        assert_eq!(
+            second
+                .files(0, 1, Some(&["annotation_status".to_owned()]))
+                .unwrap()["items"][0]["annotation_status"],
+            "private"
+        );
+        assert!(app.rows[app.selected()]["annotation"].is_null());
+        app.act(Action::View(Some(3)), &all).unwrap();
+        assert_eq!(app.rows.len(), 2);
+        assert_ne!(app.rows[0]["folder"], app.rows[1]["folder"]);
+        app.act(Action::View(Some(4)), &all).unwrap();
+        assert!(app.queues.title.contains("photos"));
+        assert!(screen_sized(&mut app, 140, 24).contains("RUNNING"));
+        app.act(Action::Page(true), &all).unwrap();
+        assert_eq!(app.queues.current.as_ref().unwrap().root, first.root);
+        assert!(screen_sized(&mut app, 140, 24).contains("PAUSED"));
+        app.act(Action::Page(false), &all).unwrap();
+        assert_eq!(app.queues.current.as_ref().unwrap().root, second.root);
+        let mut scoped = App::new("root".into(), None);
+        scoped.act(Action::View(Some(2)), &first).unwrap();
+        assert_eq!(scoped.index.total, 2);
+        assert_eq!(all.db.total_changes(), before);
+        drop((app, first, second, all));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_viewer_writes_nothing() {
         let (dir, inventory) = sample_inventory();
         let before = inventory.db.total_changes();
@@ -1119,7 +1794,7 @@ mod tests {
             Action::Refresh,
             Action::HalfDown,
             Action::HalfUp,
-            Action::Top(None),
+            Action::Top,
             Action::Find,
             Action::Help,
         ] {

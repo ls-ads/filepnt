@@ -205,6 +205,7 @@ impl Inventory {
         let scan = self.scan_locked(actor)?["run_id"]
             .as_i64()
             .context("invalid scan ID")?;
+        let mut progress = crate::progress::Progress::start(self, crate::progress::Job::Plan, None);
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO plans(root,scan,scheme) VALUES (?1,?2,?3)",
@@ -219,6 +220,7 @@ impl Inventory {
             let mut files = tx.prepare("SELECT id,path,native_path,metadata FROM files WHERE root=?1 AND json_extract(metadata,'$.kind')=?2")?;
             let mut rows = files.query(params![self.root_key, kind])?;
             while let Some(row) = rows.next()? {
+                progress.step(false);
                 let file: i64 = row.get(0)?;
                 let source: String = row.get(1)?;
                 let key: Vec<u8> = row.get(2)?;
@@ -351,6 +353,7 @@ impl Inventory {
             params![self.root_key, scan, json!({"undo":original}).to_string()],
         )?;
         let plan = tx.last_insert_rowid();
+        let mut progress = crate::progress::Progress::start(self, crate::progress::Job::Undo, None);
         let mut after = 0;
         loop {
             let batch = self.moves(original, after, Some("moved"), 128)?;
@@ -359,6 +362,7 @@ impl Inventory {
             }
             for item in batch {
                 after = item.id;
+                progress.step(false);
                 let source = Path::new(&item.target);
                 let target = Path::new(&item.source);
                 let ready = !fs_scope::exists(&self.root, target).unwrap_or(true)
@@ -414,6 +418,11 @@ impl Inventory {
         if preview["counts"]["conflict"].as_u64().unwrap_or(0) != 0 {
             bail!("plan contains conflicts; resolve them and create a fresh preview");
         }
+        let mut progress = crate::progress::Progress::start(
+            self,
+            crate::progress::Job::Validate,
+            preview["counts"]["ready"].as_u64(),
+        );
         let mut after = 0;
         loop {
             let batch = self.moves(plan, after, Some("ready"), 128)?;
@@ -423,10 +432,17 @@ impl Inventory {
             for item in batch {
                 after = item.id;
                 self.validate_move(&item)?;
+                progress.step(false);
             }
         }
         self.db
             .execute("UPDATE plans SET status='applying' WHERE id=?1", [plan])?;
+        drop(progress);
+        let mut progress = crate::progress::Progress::start(
+            self,
+            crate::progress::Job::Move,
+            preview["counts"]["ready"].as_u64(),
+        );
         let mut after = 0;
         loop {
             let batch = self.moves(plan, after, Some("ready"), 128)?;
@@ -444,6 +460,7 @@ impl Inventory {
                     bail!("destination changed during move; operation requires reconciliation");
                 }
                 self.finish_move(plan, &item, actor)?;
+                progress.step(false);
             }
         }
         self.db

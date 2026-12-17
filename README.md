@@ -44,8 +44,10 @@ filepnt search ./sample --text budget
 filepnt file read ./sample 1 --limit 4000
 filepnt organization plan ./sample --scheme photo-camera
 filepnt plan show ./sample 1
-filepnt view ./sample
+filepnt ./sample
 ```
+
+Run `filepnt` from any directory to see all inventoried folders. Use `filepnt --monitor` to watch running jobs across all file types. Supply a directory to limit the viewer to that folder.
 
 Commands take the form `filepnt COMMAND DIRECTORY [ARGUMENTS]`; add `--json` for scripting. [Using filepnt](docs/usage.md) covers output, search, the database location and the viewer's keys.
 

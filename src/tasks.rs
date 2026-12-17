@@ -1,11 +1,13 @@
 //! Predefined document tasks: summarize, tag and classify. Each has a fixed
 //! prompt and output schema; tasks can be combined into one model request.
 
+#[path = "pipeline.rs"]
+mod pipeline;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -256,6 +258,14 @@ pub(crate) struct Ask {
 
 #[derive(Args, Deserialize)]
 pub(crate) struct BatchOptions {
+    /// Simultaneous still-image requests (1 to 16). Token budgets require serial execution.
+    #[arg(long, default_value_t = 1)]
+    #[serde(default = "one_request")]
+    pub(crate) concurrency: u32,
+    /// Send only still photographs to a registered multimodal model.
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) photos: bool,
     #[command(flatten)]
     #[serde(flatten)]
     pub(crate) options: Options,
@@ -281,6 +291,29 @@ pub(crate) struct BatchOptions {
     pub(crate) budget_tokens: Option<u64>,
 }
 
+fn photo_recipe(batch: &BatchOptions) -> Result<Option<String>> {
+    if !batch.photos {
+        return Ok(None);
+    }
+    let p = models::select(&batch.options.model, false)?;
+    let spec = json!([
+        "jpeg-1280-q85-v2",
+        p.name,
+        p.endpoint,
+        p.model_id,
+        batch.tasks.contract().0,
+        batch.tasks.max_tokens()
+    ]);
+    Ok(Some(
+        blake3::hash(spec.to_string().as_bytes())
+            .to_hex()
+            .to_string(),
+    ))
+}
+
+fn one_request() -> u32 {
+    1
+}
 fn default_limit() -> u32 {
     20
 }
@@ -301,6 +334,7 @@ enum Runner {
         private: bool,
         client: Option<Box<ModelClient>>,
         permit: crate::supervision::Permit,
+        pipeline: Option<pipeline::Pipeline>,
     },
 }
 
@@ -327,6 +361,7 @@ impl Runner {
             private,
             client: None,
             permit: permit.clone(),
+            pipeline: None,
         })
     }
 }
@@ -342,7 +377,9 @@ fn process(
     runner: &mut Runner,
     actor: &str,
     charged: &mut u64,
+    recipe: Option<(&str, bool)>,
 ) -> Result<Value> {
+    let photos = recipe.is_some();
     let (path, _) = inventory.indexed_path(file)?;
     let private = inventory.is_private_path(Path::new(&path))?;
     match runner {
@@ -352,13 +389,21 @@ fn process(
         }
         _ => {}
     }
-    let excerpt = inventory.read_file_with_access(
-        file,
-        0,
-        EXCERPT_CHARS,
-        false,
-        private && matches!(runner, Runner::Model { .. }),
-    )?;
+    let excerpt = if photos {
+        ensure!(
+            !matches!(runner, Runner::Caller),
+            "photos requires a registered model"
+        );
+        crate::media::photo(inventory, file)?
+    } else {
+        inventory.read_file_with_access(
+            file,
+            0,
+            EXCERPT_CHARS,
+            false,
+            private && matches!(runner, Runner::Model { .. }),
+        )?
+    };
     if excerpt["status"] != "ok" {
         let mut status = json!({"status":excerpt["status"],"file_id":file});
         if !private && let Some(reason) = excerpt.get("reason") {
@@ -376,6 +421,7 @@ fn process(
         profile,
         client,
         permit,
+        pipeline,
         ..
     } = runner
     else {
@@ -397,21 +443,107 @@ fn process(
         *charged += ((prompt.len() + context.to_string().len()) / 4).max(1) as u64;
         return Err(inventory.keep(Path::new(&path), actor, &held)?);
     }
-    if client.is_none() {
-        *client = Some(Box::new(ModelClient::connect(profile)?.monitored(permit)));
-    }
-    let client = client.as_ref().context("model client unavailable")?;
-    let result = client.complete_json(&prompt, &context, tasks.max_tokens())?;
-    let mut update = tasks.parse(result)?;
+    // Only reuse within one private annotation database. A manual rerun refreshes the cache.
+    let mut privacy = annotations::Privacy::default();
+    let cache = if let Some((key, _)) = recipe
+        && private
+    {
+        let store = inventory.store_for(&mut privacy, Path::new(&path))?;
+        ensure!(store.is_private(), "private boundary changed");
+        let digest = revision
+            .rsplit_once(':')
+            .context("missing revision digest")?
+            .1;
+        let jpeg = excerpt["image"]["data"].as_str().context("missing JPEG")?;
+        annotations::has_table(&store, "photo_inference")?.then(|| {
+            (
+                store,
+                format!("{key}:{digest}:{}", blake3::hash(jpeg.as_bytes())),
+            )
+        })
+    } else {
+        None
+    };
+    let cached = if let Some((store, key)) = &cache
+        && matches!(recipe, Some((_, true)))
+    {
+        store
+            .query_row(
+                "SELECT model,result FROM photo_inference WHERE cache_key=?1",
+                [key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+    } else {
+        None
+    };
+    let reused = cached.is_some();
+    let (model_id, result) = if let Some((model_id, result)) = cached {
+        (model_id, serde_json::from_str(&result)?)
+    } else {
+        if client.is_none() {
+            *client = Some(Box::new(ModelClient::connect(profile)?.monitored(permit)));
+        }
+        let client = client.as_ref().context("model client unavailable")?;
+        let result = if photos {
+            let prompt = prompt
+                .replace("document excerpt", "photograph")
+                .replace("excerpt", "image");
+            if let (Some(queue), Some(_)) = (pipeline.as_mut(), recipe) {
+                let private_root = privacy.file_root(&inventory.root.join(&path))?;
+                ensure!(
+                    private_root.is_some() == private,
+                    "private boundary changed"
+                );
+                let target = pipeline::Target {
+                    file,
+                    revision: revision.to_owned(),
+                    held,
+                    private_root,
+                    cache_key: cache.map(|(_, key)| key),
+                };
+                queue.submit(
+                    client,
+                    target,
+                    prompt,
+                    excerpt["image"]["data"]
+                        .as_str()
+                        .context("missing JPEG")?
+                        .to_owned(),
+                    tasks.max_tokens(),
+                )?;
+                return Ok(json!({"file_id":file,"status":"in_progress"}));
+            }
+            client.complete_image(
+                &prompt,
+                excerpt["image"]["data"].as_str().context("missing image")?,
+                tasks.max_tokens(),
+            )?
+        } else {
+            client.complete_json(&prompt, &context, tasks.max_tokens())?
+        };
+        (client.model_id(), result)
+    };
+    let mut update = tasks.parse(result.clone())?;
+    update.photo_recipe = recipe.map(|(key, _)| key.to_owned());
     update.replaceable = Some(held);
     let saved = inventory.merge_annotation(
         file,
         revision.to_owned(),
-        (client.model_id(), &profile.name),
+        (model_id.clone(), &profile.name),
         update,
         actor,
         private,
     )?;
+    if !reused
+        && saved["status"] == "recorded"
+        && let Some((store, key)) = cache
+    {
+        store.execute(
+            "INSERT OR REPLACE INTO photo_inference(cache_key,model,result) VALUES(?1,?2,?3)",
+            params![key, model_id, result.to_string()],
+        )?;
+    }
     if private {
         return Ok(json!({"status":saved["status"],"file_id":file}));
     }
@@ -445,9 +577,11 @@ pub(crate) fn run(
         // Report why this model may not read the file.
         models::select(&options.model, true)?;
     }
+    let _progress =
+        crate::progress::Progress::start(inventory, crate::progress::Job::Annotate, Some(1));
     permit.check()?;
     let mut runner = Runner::new(&options.model, &permit)?;
-    process(inventory, file, &tasks, &mut runner, actor, &mut 0)
+    process(inventory, file, &tasks, &mut runner, actor, &mut 0, None)
 }
 
 /// Ask the person at the terminal before replacing what they wrote by hand.
@@ -487,6 +621,20 @@ pub(crate) fn run_batch_asking(
     }
     crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
     check_budget(batch.budget_tokens)?;
+    crate::limits::check(
+        "concurrency",
+        batch.concurrency.into(),
+        1,
+        crate::limits::PHOTO_CONCURRENCY,
+    )?;
+    ensure!(
+        batch.concurrency == 1 || (batch.photos && batch.budget_tokens.is_none()),
+        "concurrency requires photos without a token budget"
+    );
+    ensure!(
+        !batch.photos || batch.options.model != models::CALLER,
+        "photos requires a registered model"
+    );
     let (items, next_after) = batch_plan(inventory, &batch)?;
     let replaced = replacing(&items);
     if ask.plan {
@@ -565,11 +713,13 @@ fn pairs(replaced: &[Value]) -> impl Iterator<Item = (i64, String)> + '_ {
 /// file found sensitive while being read, or a token budget, may stop the
 /// run sooner; nothing else differs.
 fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>, Option<i64>)> {
+    let recipe = photo_recipe(batch)?;
     let wanted = fields(&batch.tasks);
     let mut privacy = annotations::Privacy::default();
     let mut items = Vec::new();
     let mut next_after = None;
-    for (file, path, metadata) in candidates(inventory, batch.after)? {
+    for candidate in candidates(inventory, batch.after) {
+        let (file, path, metadata) = candidate?;
         if items.len() as u32 == batch.limit {
             next_after = items
                 .last()
@@ -585,6 +735,7 @@ fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>
             file,
             &path,
             &metadata,
+            recipe.as_deref(),
         )? {
             continue;
         }
@@ -594,18 +745,36 @@ fn batch_plan(inventory: &Inventory, batch: &BatchOptions) -> Result<(Vec<Value>
     Ok((items, next_after))
 }
 
-fn candidates(inventory: &Inventory, after: i64) -> Result<Vec<(i64, String, Value)>> {
-    let mut statement = inventory
-        .db
-        .prepare("SELECT id, path, metadata FROM files WHERE root=?1 AND id>?2 ORDER BY id")?;
-    let rows = statement
-        .query_map(params![inventory.root_key, after], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(file, path, metadata)| Ok((file, path, serde_json::from_str(&metadata)?)))
-        .collect()
+fn candidates(
+    inventory: &Inventory,
+    mut after: i64,
+) -> impl Iterator<Item = Result<(i64, String, Value)>> + '_ {
+    let mut buffer = std::collections::VecDeque::new();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if buffer.is_empty() && !done {
+            let page = (|| -> Result<()> {
+                let mut statement=inventory.db.prepare("SELECT id,path,metadata FROM files WHERE root=?1 AND id>?2 ORDER BY id LIMIT 128")?;
+                let mut rows = statement.query(params![inventory.root_key, after])?;
+                while let Some(row) = rows.next()? {
+                    after = row.get(0)?;
+                    buffer.push_back((
+                        after,
+                        row.get::<_, String>(1)?,
+                        serde_json::from_str::<Value>(&row.get::<_, String>(2)?)?,
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(error) = page {
+                buffer.clear();
+                done = true;
+                return Some(Err(error));
+            }
+            done = buffer.len() < 128;
+        }
+        buffer.pop_front().map(Ok)
+    })
 }
 
 /// Whether a batch processes this file, before reading it.
@@ -621,10 +790,12 @@ fn eligible(
     file: i64,
     path: &str,
     metadata: &Value,
+    recipe: Option<&str>,
 ) -> Result<bool> {
     let path = Path::new(path);
     if (!batch.options.recursive && path.components().count() != 1)
         || metadata["sensitive"] == true
+        || (batch.photos && metadata["kind"] != "image")
         || matches!(metadata["kind"].as_str(), Some("audio" | "video"))
     {
         return Ok(false);
@@ -646,7 +817,14 @@ fn eligible(
             Ok(identity) => store
                 .own(&identity, &inventory.root.join(path), &inventory.root)?
                 .is_some_and(|kept| {
-                    annotations::is_current(&kept.data, metadata) && batch.tasks.done(&kept.data)
+                    annotations::is_current(&kept.data, metadata)
+                        && batch.tasks.done(&kept.data)
+                        && recipe.is_none_or(|key| {
+                            batch.tasks.fields().all(|field| {
+                                annotations::by_person(&kept.data, field)
+                                    || kept.data["authors"][field]["photo_recipe"] == key
+                            })
+                        })
                 }),
             Err(_) => true,
         };
@@ -739,8 +917,31 @@ fn run_within(
     let permit = crate::supervision::Permit::start(actor, &batch.options.model)?;
     crate::limits::check("limit", u64::from(batch.limit), 1, crate::limits::BATCH)?;
     check_budget(batch.budget_tokens)?;
+    crate::limits::check(
+        "concurrency",
+        batch.concurrency.into(),
+        1,
+        crate::limits::PHOTO_CONCURRENCY,
+    )?;
+    ensure!(
+        batch.concurrency == 1 || (batch.photos && batch.budget_tokens.is_none()),
+        "concurrency requires photos without a token budget"
+    );
+    ensure!(
+        !batch.photos || batch.options.model != models::CALLER,
+        "photos requires a registered model"
+    );
     refresh(inventory, &batch.options, actor)?;
+    let started = std::time::Instant::now();
+    let mut progress =
+        crate::progress::Progress::start(inventory, crate::progress::Job::Annotate, None);
     let mut runner = Runner::new(&batch.options.model, &permit)?;
+    if batch.concurrency > 1
+        && let Runner::Model { pipeline, .. } = &mut runner
+    {
+        *pipeline = Some(pipeline::Pipeline::default());
+    }
+    let recipe = photo_recipe(&batch)?;
     let caller = matches!(runner, Runner::Caller);
     let mut privacy = annotations::Privacy::default();
     let mut results: Vec<Value> = Vec::new();
@@ -750,7 +951,8 @@ fn run_within(
     let mut budget_reached = false;
     let mut charged = 0;
     let mut interrupted = false;
-    for (file, path, metadata) in candidates(inventory, batch.after)? {
+    for candidate in candidates(inventory, batch.after) {
+        let (file, path, metadata) = candidate?;
         if results.len() as u32 == batch.limit {
             next_after = results.last().and_then(|result| result["file_id"].as_i64());
             break;
@@ -774,6 +976,7 @@ fn run_within(
             file,
             &path,
             &metadata,
+            recipe.as_deref(),
         )? {
             skipped += 1;
             continue;
@@ -799,9 +1002,10 @@ fn run_within(
             &mut runner,
             actor,
             &mut charged,
+            recipe.as_deref().map(|key| (key, batch.pending)),
         )
         .unwrap_or_else(
-            |error| json!({"status":"failed","file_id":file,"error":format!("{error:#}")}),
+            |error| if batch.photos {json!({"status":"failed","file_id":file,"error":"image request or validation failed"})} else {json!({"status":"failed","file_id":file,"error":format!("{error:#}")})},
         );
         // A file found sensitive while reading is skipped like a marked one.
         if result["status"] == "sensitive" {
@@ -809,10 +1013,30 @@ fn run_within(
             continue;
         }
         results.push(result);
+        progress.step(results.last().is_some_and(|r| r["status"] == "failed"));
+        if let Runner::Model {
+            pipeline: Some(pool),
+            ..
+        } = &mut runner
+            && let Some(key) = recipe.as_deref()
+        {
+            charged += pool.flush(inventory, actor, &batch, key, &mut results, false);
+        }
+    }
+    if let Runner::Model {
+        pipeline: Some(pool),
+        ..
+    } = &mut runner
+        && let Some(key) = recipe.as_deref()
+    {
+        charged += pool.flush(inventory, actor, &batch, key, &mut results, true);
     }
     let mut output = json!({"processed":results.len(),"skipped":skipped,"next_after":next_after});
     if interrupted {
         output["interrupted"] = json!(true);
+    }
+    if batch.photos {
+        output["elapsed_ms"] = json!(started.elapsed().as_millis());
     }
     if confirmed.is_some() {
         output["kept_unconfirmed"] = json!(kept);
